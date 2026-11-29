@@ -20,6 +20,155 @@ const signal = /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|inc
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
 
+const incident = (task, identity, evidence) => ({
+  id: 'incident:' + hash([task.id, ...identity]), kind: 'incident', parent: task.id, owner: task.owner, state: 'unresolved', ...evidence,
+});
+
+const finite = Number.isFinite;
+const fresh = (at, now, limit) => finite(at) && finite(now) && at <= now && now - at <= limit;
+const hasBoundaries = account => typeof account === 'string' && account.startsWith('claude:');
+const exhausted = window => window?.used_percent === 100;
+function meter({ usage, now }, account, name) {
+  const window = usage?.result?.accounts?.find?.(row => row.account_id === account)?.meter?.windows?.[name];
+  if (window?.fresh !== true || !fresh(window.observed_at, now, 120)) return;
+  const { cycle, cycle_started_at: start, resets_at: end, used_percent: used } = window;
+  if (typeof cycle === 'string' && cycle && [start, end, used].every(finite) &&
+      start <= window.observed_at && now < end && used >= 0 && used <= 100) return window;
+}
+
+function runtime(owned, { state, events, now }, prior) {
+  const { snapshot, sessions } = state?.result ?? {};
+  const { cursor, events: history, gap, more } = events?.result ?? {};
+  const observed = snapshot?.observed_at;
+  if (snapshot?.fresh !== true || !fresh(observed, now, 30) || now < prior.at || gap !== false || more !== false ||
+      cursor < prior.cursor || !Array.isArray(history) || history.length !== cursor || !Array.isArray(sessions)) return;
+  if (history.some((event, index) => event.seq !== index + 1)) return;
+  let completed = prior.completed ?? 0;
+  let running = 0;
+  const stalls = new Map();
+  for (const [id, claim] of owned) {
+    if (!hasBoundaries(claim.account)) return;
+    if (claim.released) continue;
+    const session = sessions.find(row => row.id === id);
+    const run = {};
+    for (const { session_id, provider, kind, at, seq, detail } of history) {
+      if (session_id !== id || seq <= claim.after) continue;
+      if (provider !== 'claude' || !finite(at) || at < claim.at || at < run.last || at > observed) return;
+      run.last = at;
+      if (['session_started', 'session_ended', 'turn_started', 'compacted'].includes(kind)) run.idle = undefined;
+      if (['idle', 'turn_completed'].includes(kind)) run.idle ??= at;
+      if (kind === 'session_started' && !['compact', 'clear'].includes(detail?.source)) {
+        if (!['startup', 'resume'].includes(detail?.source) || run.start !== undefined) return;
+        run.start = at;
+      } else if (kind === 'session_ended' && detail?.reason !== 'clear') {
+        if (!['prompt_input_exit', 'logout'].includes(detail?.reason) || run.start === undefined) return;
+        run.spent = (run.spent ?? 0) + (at - run.start);
+        run.start = undefined;
+      }
+    }
+    if (run.last === undefined && !session) continue;
+    if (session?.account_id !== claim.account) return;
+    if (run.start !== undefined && session.availability === 'running' && session.active_since === run.start) {
+      running += (run.spent ?? 0) + (now - run.start);
+      if (session.activity === 'idle' && ['idle', 'turn_ended'].includes(session.live_activity?.state)) stalls.set(id, run.idle);
+    } else if (run.start === undefined && run.spent !== undefined && session.availability === 'stopped') {
+      completed += run.spent;
+      owned.set(id, { ...claim, released: true });
+    } else return;
+  }
+  return { spent: completed + running, completed, stalls };
+}
+
+function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets) {
+  const { declaration } = task;
+  if (task.hold || !['declared', 'running'].includes(task.state)) return 'held';
+  const approval = rows.get(source?.approval);
+  if (!declaration.scope || approval?.kind !== 'decision' || approval.parent !== task.id || approval.state !== 'approved' ||
+      !isDeepStrictEqual(approval.declaration, declaration) || !isDeepStrictEqual(scope, declaration.scope)) return 'scope';
+  if (!declaration.sha || !declaration.tree || !declaration.target || source?.target !== declaration.target ||
+      source.hull?.verdict !== 'pass' || source.hull.candidate?.tree !== declaration.tree ||
+      source.hull.base?.tree !== source.target || source.gate?.sha !== declaration.sha ||
+      !Array.isArray(source.gate.passed) || !declaration.checks?.length || !declaration.checks.every(check => source.gate.passed.includes(check))) return 'evidence';
+  if (!/^[a-z0-9][\w-]*$/i.test(id ?? '') || claims.has(id) || !Number.isInteger(policy?.slots) ||
+      claims.size >= policy.slots || remaining <= 0 ||
+      state.result.sessions.some(session => session.id === id && session.availability !== 'stopped')) return 'reservation';
+  const settings = policy.accounts?.[account];
+  const { id: review, rate } = declaration.rateReview ?? {};
+  if (!windows?.size || !review || !finite(rate) || rate <= 0) return 'unknown-policy';
+  if ([...windows.values()].includes(undefined)) return 'unknown-window';
+  const plan = settings?.internal_reset_epoch;
+  const weekly = windows.get('seven_day');
+  const receipt = resetReceipts?.[account];
+  const intents = [...rows.values()].map(row => row.shadow?.resets?.[account]).filter(Boolean);
+  if (intents.some(intent => !intent.confirmed && (receipt?.at !== intent.at || receipt.account_id !== account ||
+      !['reset', 'alreadyRedeemed'].includes(receipt.outcome) || !weekly ||
+      weekly.cycle !== receipt.cycle || weekly.cycle === intent.cycle))) return 'reset-unconfirmed';
+  if (resets[account]) resets[account].confirmed = true;
+  if (plan != null && (!finite(plan) || now > plan)) return 'plan-missed';
+  if (now === plan) return exhausted(weekly) && settings.resets_left?.seven_day > 0 &&
+    !intents.some(intent => intent.at === plan) ? 'reset-due' : 'reset-ineligible';
+  if ([...windows.values()].some(exhausted)) return 'exhausted';
+  const work = new Map([[id, remaining]]);
+  for (const [session, claim] of claims) if (claim.account === account) work.set(session, claim.remaining);
+  const active = (running ?? []).filter(session => session.account_id === account);
+  if (active.some(session => !session.id || !finite(session.remaining) || session.remaining < 0)) return 'unknown-policy';
+  for (const { id, remaining } of active) work.set(id, Math.max(work.get(id) ?? 0, remaining));
+  const band = settings?.band;
+  if (!Array.isArray(band) || band.length !== 2 || !band.every(finite) || band[0] < 0 || band[1] < band[0]) return 'unknown-policy';
+  let underuse = false;
+  for (const [name, window] of windows) {
+    const pace = settings.windows?.[name];
+    if (!pace || pace.cycle !== window.cycle || ![pace.baseline, pace.quota, pace.until].every(finite) ||
+        pace.baseline < 0 || pace.baseline > window.used_percent || pace.quota <= 0) return 'unknown-policy';
+    const horizon = Math.min(pace.until, window.resets_at, name === 'seven_day' ? plan ?? Infinity : Infinity) - now;
+    if (horizon <= 0) return 'unknown-policy';
+    const cost = [...work.values()].reduce((sum, seconds) => sum + Math.min(horizon, seconds) * rate / 3600, window.used_percent);
+    if (cost > Math.min(100, pace.baseline + band[1] * pace.quota)) return 'pacing';
+    underuse ||= cost < pace.baseline + band[0] * pace.quota;
+  }
+  return underuse ? 'underuse' : 'admit';
+}
+
+async function check(id, input, rows, save) {
+  const task = rows.get(id);
+  if (task?.kind !== 'task') return { reason: 'unknown-task' };
+  const { now, request, policy } = input;
+  const previous = task.shadow ?? {};
+  const owned = new Map(Object.entries(structuredClone(previous.owned ?? {})));
+  const run = runtime(owned, input, previous);
+  const { size, accounts } = task.declaration;
+  if (!finite(size) || size <= 0) return { reason: 'unknown-size' };
+  const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
+  const depleted = Object.values(previous.owned ?? {}).some(claim => !claim.released && [...windows(claim.account).values()].some(exhausted));
+  const spent = run?.spent ?? null;
+  const stop = previous.stop ?? (spent >= 2 * size ? 'twice-size' : depleted ? 'exhausted' : null);
+  if (!run || (request && !hasBoundaries(request.account))) {
+    if (stop && !previous.stop) await save([{ ...task, shadow: { ...previous, stop } }]);
+    return { reason: 'unknown-clock', spent: null, stop, owned: previous.owned ?? {} };
+  }
+  const remaining = Math.max(0, size - spent);
+  for (const claim of owned.values()) claim.remaining = remaining;
+  const reservations = [...rows.values()].flatMap(row => row === task ? [...owned] : Object.entries(row.shadow?.owned ?? {}));
+  const claims = new Map(reservations.filter(([, claim]) => !claim.released));
+  const entries = [];
+  for (const [id, at] of run.stalls) {
+    if (task.state !== 'running' || task.hold || !finite(at) || !finite(policy?.stallSeconds) || now - at < policy.stallSeconds ||
+        [...windows(owned.get(id).account).values()].some(window => !window || exhausted(window))) continue;
+    const row = incident(task, ['stall', id, at], { reason: 'stall', session: id, at });
+    if (!rows.has(row.id)) entries.push(row);
+  }
+  const resets = structuredClone(previous.resets ?? {});
+  const measured = windows(request?.account);
+  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, remaining, measured, resets) : 'observed';
+  const cursor = input.events.result.cursor;
+  const admitted = verdict === 'admit' || verdict === 'underuse';
+  if (verdict === 'reset-due') resets[request.account] = { at: now, cycle: measured.get('seven_day').cycle };
+  if (admitted) owned.set(request.id, { account: request.account, after: cursor, at: now, remaining });
+  const shadow = { at: now, cursor, completed: run.completed, owned: Object.fromEntries(owned), resets, stop };
+  if (entries.length || !isDeepStrictEqual(previous, shadow)) await save([...entries, { ...task, shadow }]);
+  return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, owned: shadow.owned };
+}
+
 export function helm(store, lock) {
   const edit = run => locked(lock, async () => {
     const book = await store.read();
@@ -43,8 +192,9 @@ export function helm(store, lock) {
       if (row.kind === 'question' && (!Number.isFinite(row.opened) || row.default === undefined)) throw Error('question needs opening time and default');
       if (row.deadline !== undefined && !Number.isFinite(row.deadline)) throw Error('deadline must be a finite timestamp');
       if (row.deadline > row.opened + 1800000 && !row.reason?.trim()) throw Error('extended deadline needs a reason');
-      return save([{ ...row, actions: prior?.actions }], expected);
+      return save([{ ...row, actions: prior?.actions, shadow: prior?.shadow }], expected);
     }),
+    check: (id, input) => edit(check.bind(null, id, structuredClone(input))),
     expire: (id, now) => edit((rows, save) => {
       const row = rows.get(id);
       if (row?.kind === 'question' && row.state === 'open' && now >= (row.deadline ?? row.opened + 1800000))
@@ -61,11 +211,11 @@ export function helm(store, lock) {
         if (!refs.length && !held && !signal.test(sentence)) continue;
         const known = refs.filter(ref => rows.has(ref));
         for (const ref of known) resolved.add(ref);
-        const key = 'incident:' + hash([id, replyId, index]);
-        if (rows.has(key)) continue;
-        if (held) hold ||= 'HOLD';
         const state = known.length && known.length === refs.length ? 'resolved' : 'unresolved';
-        entries.push({ id: key, kind: 'incident', parent: id, owner: task.owner, state, index, span: reply });
+        const row = incident(task, [replyId, index], { state, index, span: reply });
+        if (rows.has(row.id)) continue;
+        if (held) hold ||= 'HOLD';
+        entries.push(row);
       }
       if (hold !== task.hold) entries.push({ ...task, hold });
       if (entries.length) await save(entries);

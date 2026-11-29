@@ -54,12 +54,97 @@ const cases = {
     }
   },
 };
+const account = 'claude:work';
+const alternate = 'claude:personal';
+const codex = 'codex:work';
+const accounts = Object.fromEntries([account, alternate, codex].map(id => [id, ['seven_day']]));
+const declaration = { scope: 'proof', sha: 'source', tree: 'candidate', target: 'base', checks: ['unit'],
+  accounts, size: 100, rateReview: { id: 'bound', rate: 360 } };
+const shadowTask = { ...task, state: 'running', declaration };
+const approval = { id: 'decision:approval', kind: 'decision', parent: task.id, state: 'approved', declaration };
+const source = { approval: approval.id, target: 'base', hull: { verdict: 'pass', base: { tree: 'base' }, candidate: { tree: 'candidate' } },
+  gate: { sha: 'source', passed: ['unit'] } };
+const running = (id, active_since, account_id = account, activity = 'busy') => ({ id, account_id, active_since, activity, availability: 'running',
+  live_activity: { state: activity === 'idle' ? 'turn_ended' : 'working' } });
+const stopped = [{ id: 'a', account_id: account, availability: 'stopped' }];
+const start = (id, at) => [id, 'session_started', at, { source: 'startup' }];
+const end = at => ['a', 'session_ended', at, { reason: 'prompt_input_exit' }];
+const history = [start('a', 110)];
+const runA = [running('a', 110)];
+const request = (id = 'a', target = account) => ({ id, account: target, scope: 'proof' });
+const observe = (now, sessions = [], journal = [], { used = 0, plan, credit = 1, patch = {}, gap = false } = {}) => {
+  const seven_day = patch && { fresh: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 1000, used_percent: used, ...patch };
+  const pace = { band: [0.75, 1], internal_reset_epoch: plan, resets_left: { seven_day: credit },
+    windows: { seven_day: { baseline: used, quota: 25, until: 1000, cycle: 'week' } } };
+  const events = journal.map(([session_id, kind, at, detail = {}, provider = 'claude'], index) =>
+    ({ seq: index + 1, session_id, provider, source: provider === 'claude' ? 'hook' : 'supervisor', kind, at, detail }));
+  return {
+    now, source, policy: { slots: 4, stallSeconds: 20, accounts: Object.fromEntries(Object.keys(accounts).map(id => [id, pace])) },
+    usage: { result: { accounts: Object.keys(accounts).map(account_id => ({ account_id, meter: { windows: { seven_day } } })) } },
+    state: { result: { snapshot: { observed_at: now, fresh: true }, sessions } },
+    events: { result: { cursor: events.length, gap, more: false, events } },
+  };
+};
+const idle = (now, used) => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', 'turn_completed', 120]], { used });
+const reset = (now, used, credit) => observe(now, [], [], { used, credit, plan: 101 });
+const reserve = [observe(100), request(), { reason: 'admit', underuse: true }];
+const traces = {
+  'fresh window admits and underuse advises': [reserve],
+  'stale, null, future and inconsistent windows refuse': [{ observed_at: -21 }, null, { observed_at: 101 }, { cycle_started_at: 101 }, { cycle: null }]
+    .map(patch => [observe(100, [], [], { patch }), request(), { reason: 'unknown-window' }]),
+  'reservation and running identity count once': [reserve,
+    [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), { reason: 'admit' }]],
+  'reset requires recorded time, exhausted weekly window and stored reset': [
+    [reset(100, 100), request(), { reason: 'exhausted' }],
+    [reset(101, 0), request(), { reason: 'reset-ineligible' }],
+    [reset(101, 100, 0), request(), { reason: 'reset-ineligible' }],
+    [reset(101, 100), request(), { reason: 'reset-due' }],
+    [reset(101, 100), request(), { reason: 'reset-unconfirmed' }]],
+  'missed plan does not redeem': [[reset(102, 100), request(), { reason: 'plan-missed' }]],
+  'accounts without boundaries hold transfers with unknown time': [
+    [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), request('a', codex), { reason: 'unknown-clock', spent: null }]],
+  'account switch retains prior runtime': [reserve,
+    [observe(141, stopped, [...history, end(140)]), request('a', alternate), { reason: 'admit' }],
+    [observe(160, [running('a', 150, alternate)], [...history, end(140), start('a', 150)]), null, { spent: 40 }]],
+  'concurrent runtime sums and compaction keeps counting': [reserve,
+    [observe(100), request('b'), { reason: 'admit' }],
+    [observe(150, [...runA, running('b', 120)], [...history, start('b', 120), ['a', 'compacted', 125], ['a', 'session_started', 125, { source: 'compact' }]]), null, { spent: 70 }]],
+  'event gap and backward time hold work': [reserve,
+    [observe(101, [], [], { gap: true }), request('b'), { reason: 'unknown-clock' }],
+    [observe(99), request('b'), { reason: 'unknown-clock' }]],
+  'twice-size stop persists after restart and retains reservation until confirmed': [reserve,
+    [observe(210, runA, history), null, { atSize: true }],
+    [observe(310, runA, history), null, { stop: 'twice-size', 'owned.a.released': undefined }],
+    [observe(311, stopped, history), null, { reason: 'unknown-clock', spent: null, stop: 'twice-size', 'owned.a.released': undefined }],
+    [observe(312, stopped, [...history, end(310)]), null, { stop: 'twice-size', 'owned.a.released': true }]],
+  'paused and quota-wait do not stall': [reserve,
+    ['paused'],
+    [idle(140), null, { incidents: [] }],
+    ['running'],
+    [idle(141, 100), null, { incidents: [], stop: 'exhausted' }]],
+  'active turn is not a stall': [reserve,
+    [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), null, { incidents: [] }]],
+  'one incident per stall': [reserve,
+    [idle(140), null, { incidents: [['stall', 120]] }],
+    [idle(141), null, { incidents: [['stall', 120]] }]],
+};
+for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ api, read, candidates }) => {
+  await api().write(1, approval);
+  for (const [input, request, expected] of trace) {
+    if (typeof input === 'string') await api().write(read().revision, { ...shadowTask, state: input });
+    else {
+      const verdict = await api().check(task.id, { ...input, request });
+      const actual = { ...verdict, incidents: candidates().map(row => [row.reason, row.at]) };
+      for (const [key, value] of Object.entries(expected)) deepEqual(key.split('.').reduce((node, part) => node[part], actual), value, key);
+    }
+  }
+};
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   const dir = mkdtempSync(tmpdir() + '/helm-');
   t.after(() => rmSync(dir, { recursive: true }));
   const file = dir + '/book';
   const read = () => JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ revision: 1, rows: [{ ...task, revision: 1 }] }));
+  writeFileSync(file, JSON.stringify({ revision: 1, rows: [{ ...(Object.hasOwn(traces, name) ? shadowTask : task), revision: 1 }] }));
   const intent = () => read().rows[0].actions[0];
   const store = {
     read,
