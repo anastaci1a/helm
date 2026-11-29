@@ -54,9 +54,7 @@ const cases = {
     }
   },
 };
-const account = 'claude:work';
-const alternate = 'claude:personal';
-const codex = 'codex:work';
+const [account, alternate, codex] = ['claude:work', 'claude:personal', 'codex:work'];
 const accounts = Object.fromEntries([account, alternate, codex].map(id => [id, ['seven_day']]));
 const declaration = { scope: 'proof', sha: 'source', tree: 'candidate', target: 'base', checks: ['unit'],
   accounts, size: 100, rateReview: { id: 'bound', rate: 360 } };
@@ -95,6 +93,7 @@ const traces = {
   'reservation and running identity count once': [reserve,
     [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), { reason: 'admit' }]],
   'reset requires recorded time, exhausted weekly window and stored reset': [
+    [observe(100, [], [], { used: 100 }), request(), { reason: 'exhausted' }],
     [reset(100, 100), request(), { reason: 'exhausted' }],
     [reset(101, 0), request(), { reason: 'reset-ineligible' }],
     [reset(101, 100, 0), request(), { reason: 'reset-ineligible' }],
@@ -108,6 +107,7 @@ const traces = {
     [observe(160, [running('a', 150, alternate)], [...history, end(140), start('a', 150)]), null, { spent: 40 }]],
   'concurrent runtime sums and compaction keeps counting': [reserve,
     [observe(100), request('b'), { reason: 'admit' }],
+    [observe(100), request('c'), { reason: 'pacing' }],
     [observe(150, [...runA, running('b', 120)], [...history, start('b', 120), ['a', 'compacted', 125], ['a', 'session_started', 125, { source: 'compact' }]]), null, { spent: 70 }]],
   'event gap and backward time hold work': [reserve,
     [observe(101, [], [], { gap: true }), request('b'), { reason: 'unknown-clock' }],
