@@ -1,0 +1,25 @@
+docs = ["README.md"]
+[components.helm]
+role = "shadow-coordination"
+paths = ["src/**", "test/**", ".hull/map.toml", "README.md"]
+production = ["src/**"]
+tests = ["test/**"]
+commands = ["node --test test/helm.test.mjs"]
+config = [".hull/map.toml#components.helm"]
+deps = []
+public = []
+uses = []
+budget = 220
+page = "README.md"
+[components.hull]
+role = "snapshot-ratchet"
+paths = [".hull/hull.mjs", ".hull/score.json", ".github/workflows/hull.yml"]
+production = [".hull/hull.mjs"]
+tests = []
+commands = ["node .hull/hull.mjs check", "node .hull/hull.mjs init"]
+config = [".github/workflows/hull.yml#jobs.score"]
+deps = []
+public = ["command:node .hull/hull.mjs check"]
+uses = []
+budget = 531
+page = "README.md"

@@ -1,0 +1,22 @@
+name: Hull
+
+on: [pull_request, push]
+permissions: { contents: read }
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: '22', package-manager-cache: false }
+      - name: Check structure and docs
+        env:
+          HULL_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HULL_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          base="$HULL_BASE"
+          if [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
+            base=$(git merge-base HEAD "refs/remotes/origin/$HULL_DEFAULT_BRANCH"); fi
+          npm install --prefix "$RUNNER_TEMP/hull" --no-save --package-lock=false --ignore-scripts marked@15.0.12
+          NODE_PATH="$RUNNER_TEMP/hull/node_modules" node .hull/hull.mjs check --base "$base"
