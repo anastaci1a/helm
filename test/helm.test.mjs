@@ -88,8 +88,8 @@ const reset = (now, used, credit) => observe(now, [], [], { used, credit, plan: 
 const reserve = [observe(100), request(), { reason: 'admit', underuse: true }];
 const traces = {
   'fresh window admits and underuse advises': [reserve],
-  'stale, null, future and inconsistent windows refuse': [{ observed_at: -21 }, null, { observed_at: 101 }, { cycle_started_at: 101 }, { cycle: null }]
-    .map(patch => [observe(100, [], [], { patch }), request(), { reason: 'unknown-window' }]),
+  'stale, null, future and inconsistent windows refuse': [{ observed_at: 79 }, null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null }]
+    .map(patch => [observe(200, [], [], { patch }), request(), { reason: 'unknown-window' }]),
   'reservation and running identity count once': [reserve,
     [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), { reason: 'admit' }]],
   'reset requires recorded time, exhausted weekly window and stored reset': [
