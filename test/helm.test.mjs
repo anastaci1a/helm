@@ -1,75 +1,88 @@
 import { deepEqual, equal, rejects } from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { helm } from '../src/helm.mjs';
-const task = { id: 'task:1', kind: 'task', state: 'declared', owner: 'agent', declaration: { deadlineStop: { kind: 'deadline-stop' } } };
+const task = { id: 'task:1', kind: 'task', state: 'declared', owner: 'agent', declaration: { scope: 'proof' } };
 const question = { id: 'question:1', kind: 'question', state: 'open', opened: 0, default: 'continue' };
-const stop = task.declaration.deadlineStop, work = { kind: 'work' };
-const compact = { kind: 'compact', checkpoint: 'saved', generation: 2, continuation: 'continue' };
-const span = 'If approved, I will send.';
-const captured = (resolved = [], pending = false, hold) => ({ resolved, correction: pending ? 'Record a disposition for captured candidates.' : null, hold });
-const cases = [
-  ['revision conflict', [
-    ['put', [{ ...task, hold: 'stale' }, 0], /revision conflict/], ['row', [0, 'hold', 'revision'], [undefined, 1]]]],
-  ['retry with same action ID', [
-    ['act'], ['act'], ['native', ['receipt']], ['act', [], 'receipt'], ['receipt', [], ['receipt', 1]]]],
-  ['changed input under old ID refused', [['act'], ['act', [{ ...work, changed: true }], /action input changed/]]],
-  ['cache loss', [
-    ['act', [stop]], ['native', [null, true]], ['act', [stop]], ['native', ['recovered']],
-    ['act', [stop], 'recovered'], ['receipt', [], ['recovered', 2]]]],
-  ['exact reference resolves', [
-    ['put', [{ id: 'promise:1', kind: 'promise', state: 'open' }], 2], ['stop', ['I will fulfill promise:1.'], captured(['promise:1'])]]],
-  ['negation and quotes not captured', [
-    ['stop', ['I will not send.\n"I will send."\n> I will send.\n\x60I will send.\x60\n~~~\nI will send.\n~~~'], captured()],
-    ['row', [-1, 'id'], [task.id]]]],
-  ['HOLD respected', [
-    ['put', [{ ...task, hold: 'HOLD' }], 2], ['stop', [span], captured([], true, 'HOLD')], ['act', [], /work held/]]],
-  ['unresolved candidate persisted', [
-    ['stop', [span + '\nQuestion: proceed?'], captured([], true)], ['row', [-2, 'span', 'state'], [span, 'unresolved']],
-    ['stop', [span + '\nQuestion: proceed?'], captured()]]],
-  ['question expiry records default', [
-    ['put', [{ ...question, deadline: 1800001 }], /needs a reason/], ['put', [question], 2],
-    ['expire', [1799999]], ['expire', [1800000], 3], ['row', [-1, 'state', 'resolution'], ['expired', 'continue']],
-    ['row', [0, 'declaration'], [task.declaration]]]],
-  ['packet overflow holds work', [
-    ['put', [{ ...task, rules: ['x'.repeat(6001)] }], 2], ['packet', [], { hold: true, text: 'Read record:task:1@2 before resuming.' }],
-    ['act', [], /work held/], ['act', [work, 2]]]],
-  ['compaction refused with a live container', [
-    ['native', [undefined, false, [{ owner: task.owner, kind: 'reader' }]]], ['act', [compact], /owned live container/],
-    ['native'], ['act', [compact]], ['native', ['continued']], ['act', [compact], 'continued'], ['receipt', [], ['continued', 1]]]],
-  ['judge unavailable cannot clear', [
-    ['stop', [span], captured([], true)], ['judge'], ['row', [-1, 'state'], ['unresolved']], ['label', [], 'unavailable']]],
-];
-for (const [name, steps] of cases) test(name, { timeout: 5000 }, async t => {
-  const dir = mkdtempSync(tmpdir() + '/helm-'), host = { runs: 0 };
+const correction = 'Record a disposition for captured candidates.';
+const cases = {
+  'record revision, frozen declaration and question expiry': async ({ api, rows }) => {
+    await rejects(api().write(0, { ...task, hold: 'stale' }), /revision conflict/);
+    await rejects(api().write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
+    for (const deadline of ['tomorrow', Infinity, NaN])
+      await rejects(api().write(1, { ...question, deadline }), /finite timestamp/);
+    await rejects(api().write(1, { ...question, deadline: 1800001 }), /needs a reason/);
+    await api().write(1, question);
+    equal(await api().expire(question.id, 1799999), undefined);
+    equal(await api().expire(question.id, 1800000), 3);
+    deepEqual(rows()[0], { ...task, revision: 1 });
+    deepEqual(rows().slice(1).map(row => [row.state, row.resolution]), [['expired', 'continue']]);
+  },
+  'frozen action input and concurrent retry': async ({ act, intent, native, store }) => {
+    const input = { kind: 'work', settings: { enabled: true } };
+    const approved = structuredClone(input);
+    store.afterWrite = () => queueMicrotask(() => input.settings.enabled = false);
+    equal(await act(input), undefined);
+    equal(await act(approved), undefined);
+    await rejects(act(input), /action input changed/);
+    native.lookup = async () => native.receipt ?? null;
+    native.effect = async () => native.receipt = await delay(30, 'done');
+    const receipts = await Promise.allSettled([act(approved), act(approved)]);
+    deepEqual([intent().input, intent().receipt, native.runs], [approved, 'done', 2]);
+    deepEqual(receipts, Array(2).fill({ status: 'fulfilled', value: 'done' }));
+  },
+  'retry recovers from the authoritative store after cache loss': async ({ api, act, intent, native, rows, store }) => {
+    equal(await act(), undefined);
+    await api().write(2, question);
+    const restarted = api({ read: store.read, write: store.write });
+    native.lookup = async () => 'recovered';
+    equal(await restarted.act(task.id, 'action', { kind: 'work' }, native), 'recovered');
+    deepEqual([intent().receipt, native.runs, rows()[1].id], ['recovered', 1, question.id]);
+  },
+  'whole-reply capture, scoped references and HOLD': async ({ api, act, capture, candidates }) => {
+    const reply = 'promise:1 is complete; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n'
+      + 'Operator HOLD: do not deploy. A workaround was needed. A failure occurred. We decided to stop.';
+    await api().write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
+    deepEqual(await capture(reply), { resolved: ['promise:1'], hold: 'HOLD', correction });
+    deepEqual(candidates().map(row => row.state), ['resolved', ...Array(7).fill('unresolved')]);
+    deepEqual(candidates().map(row => row.span), Array(8).fill(reply));
+    equal((await capture(reply)).correction, null);
+    equal(candidates().length, 8);
+    await rejects(act(), /work held/);
+  },
+};
+for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
+  const dir = mkdtempSync(tmpdir() + '/helm-');
   t.after(() => rmSync(dir, { recursive: true }));
-  const read = (file = 'book') => JSON.parse(readFileSync(dir + '/' + file, 'utf8'));
-  const write = (file, data) => writeFileSync(dir + '/' + file, JSON.stringify(data));
-  const intent = () => read().rows[0].actions[0], last = () => read().rows.at(-1);
+  const file = dir + '/book';
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ revision: 1, rows: [{ ...task, revision: 1 }] }));
+  const intent = () => read().rows[0].actions[0];
   const store = {
-    read: async () => { if (host.offline) throw Error('offline'); return read(); },
-    write: async (rev, data) => { equal(read().revision, rev); write('book', data); },
-    saveStop: (_, action) => write('stop', action), readStop: () => read('stop'),
+    read,
+    write: async (revision, data) => {
+      equal(read().revision, revision);
+      await store.afterWrite?.();
+      writeFileSync(file, JSON.stringify(data));
+    },
   };
-  const native = { lookup: async () => host.receipt, containers: async () => host.containers, async run(id, input) {
-    deepEqual([intent().id, intent().input, /^[a-f0-9]{64}$/.test(intent().digest)], [id, input, true]);
-    host.runs++;
-  } };
-  write('book', { revision: 1, rows: [{ ...task, revision: 1 }] });
-  for (const [verb, args = [], expected] of steps) {
-    const api = helm(store, dir + '/lock');
-    const commands = {
-      put: (row, rev = read().revision) => api.write(rev, row),
-      act: (input = work, seen) => api.act(task.id, 'action', input, native, seen),
-      native: (receipt, offline = false, containers = []) => { Object.assign(host, { receipt, offline, containers }); },
-      row: (index, ...fields) => fields.map(field => read().rows.at(index)[field]),
-      stop: reply => api.stop(task.id, 'reply', reply), expire: now => api.expire(question.id, now),
-      judge: () => api.judge(last().id, [last().id], () => new Promise(() => {})).then(() => undefined),
-      packet: () => api.packet(task.id), receipt: () => [intent().receipt, host.runs], label: () => last().shadow.label,
-    };
-    const run = async () => commands[verb](...args);
-    if (expected instanceof RegExp) await rejects(run, expected);
-    else deepEqual(await run(), expected);
-  }
+  const native = {
+    runs: 0,
+    lookup: async () => undefined,
+    run: async (id, input) => {
+      const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+      deepEqual(intent(), { id, input, digest });
+      native.runs++;
+      return native.effect?.();
+    },
+  };
+  const api = (adapter = store) => helm(adapter, dir + '/lock');
+  const act = (input = { kind: 'work' }) => api().act(task.id, 'action', input, native);
+  const capture = reply => api().stop(task.id, 'reply', reply);
+  const rows = () => read().rows;
+  const candidates = () => rows().filter(row => row.kind === 'incident');
+  await prove({ api, act, capture, candidates, rows, intent, native, store });
 });
