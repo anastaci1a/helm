@@ -9,7 +9,7 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 220
+budget = 600
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"
