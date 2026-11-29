@@ -7,7 +7,6 @@ import { test } from 'node:test';
 import { helm } from '../src/helm.mjs';
 const task = { id: 'task:1', kind: 'task', state: 'declared', owner: 'agent', declaration: { scope: 'proof' } };
 const question = { id: 'question:1', kind: 'question', state: 'open', opened: 0, default: 'continue' };
-const correction = 'Record a disposition for captured candidates.';
 const cases = {
   'record revision, frozen declaration and question expiry': async ({ api, rows }) => {
     await rejects(api().write(0, { ...task, hold: 'stale' }), /revision conflict/);
@@ -25,14 +24,15 @@ const cases = {
     const input = { kind: 'work', settings: { enabled: true } };
     const approved = structuredClone(input);
     store.afterWrite = () => queueMicrotask(() => input.settings.enabled = false);
-    equal(await act(input), undefined);
-    equal(await act(approved), undefined);
+    for (const candidate of [input, approved]) equal(await act(candidate), undefined);
     await rejects(act(input), /action input changed/);
     native.lookup = async () => native.receipt ?? null;
-    native.effect = async () => native.receipt = await delay(30, 'done');
-    const receipts = await Promise.allSettled([act(approved), act(approved)]);
-    deepEqual([intent().input, intent().receipt, native.runs], [approved, 'done', 2]);
-    deepEqual(receipts, Array(2).fill({ status: 'fulfilled', value: 'done' }));
+    native.effect = async input => {
+      input.settings.enabled = false;
+      return native.receipt = await delay(30, 'done');
+    };
+    const receipts = await Promise.all([act(approved), act(approved)]);
+    deepEqual([intent().input, intent().receipt, native.runs, receipts], [approved, 'done', 2, ['done', 'done']]);
   },
   'retry recovers from the authoritative store after cache loss': async ({ api, act, intent, native, rows, store }) => {
     equal(await act(), undefined);
@@ -42,16 +42,16 @@ const cases = {
     equal(await restarted.act(task.id, 'action', { kind: 'work' }, native), 'recovered');
     deepEqual([intent().receipt, native.runs, rows()[1].id], ['recovered', 1, question.id]);
   },
-  'whole-reply capture, scoped references and HOLD': async ({ api, act, capture, candidates }) => {
-    const reply = 'promise:1 is complete; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n'
-      + 'Operator HOLD: do not deploy. A workaround was needed. A failure occurred. We decided to stop.';
+  'whole-reply capture, scoped references and HOLD': async ({ api, act, capture, candidates, read }) => {
     await api().write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
-    deepEqual(await capture(reply), { resolved: ['promise:1'], hold: 'HOLD', correction });
-    deepEqual(candidates().map(row => row.state), ['resolved', ...Array(7).fill('unresolved')]);
-    deepEqual(candidates().map(row => row.span), Array(8).fill(reply));
-    equal((await capture(reply)).correction, null);
-    equal(candidates().length, 8);
-    await rejects(act(), /work held/);
+    for (const [index, hold] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
+      const reply = `promise:1 done; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n${hold} A workaround. A failure. We decided.`;
+      await api().write(read().revision, task);
+      deepEqual(await capture(reply), { resolved: ['promise:1'], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' });
+      equal((await capture(reply)).correction, null);
+      deepEqual(candidates().slice(index * 8).map(row => [row.state, row.span]), [['resolved', reply], ...Array(7).fill(['unresolved', reply])]);
+      await rejects(act(), /work held/);
+    }
   },
 };
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
@@ -76,13 +76,13 @@ for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 },
       const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
       deepEqual(intent(), { id, input, digest });
       native.runs++;
-      return native.effect?.();
+      return native.effect?.(input);
     },
   };
   const api = (adapter = store) => helm(adapter, dir + '/lock');
   const act = (input = { kind: 'work' }) => api().act(task.id, 'action', input, native);
-  const capture = reply => api().stop(task.id, 'reply', reply);
+  const capture = reply => api().stop(task.id, reply, reply);
   const rows = () => read().rows;
   const candidates = () => rows().filter(row => row.kind === 'incident');
-  await prove({ api, act, capture, candidates, rows, intent, native, store });
+  await prove({ api, act, capture, candidates, read, rows, intent, native, store });
 });

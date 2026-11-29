@@ -15,7 +15,7 @@ async function locked(path, run) {
   }
 }
 const reference = /\b(task|promise|question|decision|incident):[\w-]+(?:\.[\w-]+)*/g;
-const operatorHold = /\boperator[ \t]+HOLD\b|^\s*HOLD\s*(?=:|[.!?]?$)/i;
+const operatorHold = /(?<![\p{L}\p{M}\p{N}])HOLD(?![\p{L}\p{M}\p{N}])/iu;
 const signal = /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|incident|question|decision|decided|failed)\b|\?/i;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
