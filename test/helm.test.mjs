@@ -139,6 +139,67 @@ for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ api, 
     }
   }
 };
+const [previous, moved, result, candidate, base, tree, refreshed] = [...'1234567'].map(ch => ch.repeat(40));
+const [checker, map, artifact] = [...'abc'].map(ch => ch.repeat(64));
+const snapshot = tree => ({ tree, map, findings: {}, totals: { structure: 0, docs: 0, duplicateOwners: 0, reachIns: 0, components: 1 } });
+const hull = { verdict: 'pass', checker, base: snapshot(base), candidate: snapshot(tree), paths: ['src/helm.mjs'],
+  deltas: { helm: { total: 1, production: 1, tests: 0 } }, diagnostics: [] };
+const plan = { ref: 'refs/heads/main', expected: previous, result, candidate, base, tree, hull, gate: { sha: result, passed: ['unit'] } };
+const landing = { scope: 'proof', ref: plan.ref, sha: candidate, checker, paths: [...hull.paths, '.hull/score.json'], checks: ['unit'], positive: hull.deltas };
+const refused = 'refused';
+const landTraces = {
+  'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
+  'moved target requires fresh proof and conditional update': [[{ at: moved }, refused, 0],
+    [{ review: true, race: previous }, refused, 1], [{ at: moved, review: true, action: 'fresh' }, refreshed, 2, 'landed']],
+  'stale or unknown receipt or checks refuse': [[{ hull: { checker: map } }, refused, 0], [{ hull: { candidate: { ...hull.candidate, map: checker } } }, refused, 0],
+    [{ hull: { verdict: 'unknown' }, review: true }, refused, 0], [{ gate: { sha: candidate, passed: ['unit'] }, review: true }, refused, 0]],
+  'unauthorized path, baseline change or positive delta refuses': [
+    [{ hull: { paths: ['secret'] }, review: true }, refused, 0], [{ hull: { paths: ['.hull/score.json'] }, review: true }, refused, 0],
+    [{ hull: { deltas: { helm: { total: 1, production: 2, tests: -1 } } }, review: true }, refused, 0]],
+  'label and commit note alone refuse': [[{ label: 'approved', note: 'Hull-New: helm allow', noReview: true }, refused, 0]],
+  'interrupted landing stays unknown until receipt and target agree': [[{ lost: true }, undefined, 1], [{}, undefined, 1],
+    [{ recover: true, observed: previous }, undefined, 1], [{ recover: true }, result, 1, 'landed']],
+  'no-code close requires reviewed artifact hash': [[{ kind: 'close' }, refused, 0], [{ kind: 'close', artifact: map }, refused, 0],
+    [{ kind: 'close', artifact }, artifact, 0, 'closed']],
+  'unknown retirement stop keeps files': [[{ kind: 'retire', stop: 'unknown' }, refused, 0]],
+  'confirmed retirement and preserved work clean only owned files': [[{ kind: 'retire', reachable: false }, refused, 0],
+    [{ kind: 'retire', work: 'dirty' }, refused, 0], [{ kind: 'retire', work: 'saved' }, 'cleaned', 1]],
+};
+for (const [name, trace] of Object.entries(landTraces)) cases[name] = async ({ api, read, store }) => {
+  const declaration = trace[0][0].kind === 'close' ? task.declaration : landing;
+  const review = { ...approval, declaration, plan, artifact };
+  await store.write(1, { revision: 2, rows: [{ ...task, state: 'reviewed', declaration }, review] });
+  await rejects(api().write(2, { ...read().rows[0], state: 'landed' }), /requires an action receipt/);
+  const files = new Map([['owned', { id: 'owned', task: task.id, owner: task.owner }],
+    ['foreign', { id: 'foreign', task: task.id, owner: 'other' }], ['other-task', { id: 'other-task', task: 'task:2', owner: task.owner }]]);
+  let target = previous;
+  let runs = 0;
+  for (const [step, receipt, effects, state = 'reviewed'] of trace) {
+    target = step.at ?? target;
+    const proposedResult = target === moved ? refreshed : result;
+    const proposal = { ...plan, expected: target, result: proposedResult, hull: { ...hull, ...step.hull }, gate: step.gate ?? { ...plan.gate, sha: proposedResult } };
+    if (step.review) await api().write(read().revision, { ...review, plan: proposal });
+    const native = { propose: async () => proposal, target: async () => step.observed ?? target, lookup: async () => step.recover ? result : undefined,
+      preservation: async () => ({ task: task.id, owner: task.owner, stop: step.stop ?? 'confirmed', reachable: step.reachable ?? true,
+        work: step.work ?? 'clean', resources: [...files.values()] }),
+      run: async (actionId, effect) => {
+        deepEqual(effect, read().rows[0].actions.find(item => item.id === actionId).plan);
+        runs++;
+        if (effect.kind === 'land') {
+          target = step.race ?? target;
+          if (target !== effect.expected) return refused;
+          target = effect.result;
+          return step.lost ? undefined : target;
+        }
+        for (const { id } of effect.resources) files.delete(id);
+        return 'cleaned';
+      } };
+    const input = { kind: step.kind ?? 'land', review: step.noReview ? undefined : review.id, artifact: step.artifact, label: step.label, note: step.note };
+    equal(await api().act(task.id, step.action ?? 'land', input, native), receipt);
+    if (receipt === undefined) equal(read().rows[0].actions[0].receipt, undefined);
+    deepEqual([read().rows[0].state, runs, [...files.keys()]], [state, effects, receipt === 'cleaned' ? ['foreign', 'other-task'] : ['owned', 'foreign', 'other-task']]);
+  }
+};
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   const dir = mkdtempSync(tmpdir() + '/helm-');
   t.after(() => rmSync(dir, { recursive: true }));
