@@ -1,9 +1,9 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, openSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-
 async function locked(path, run) {
   const fd = openSync(path, 'a');
   try {
@@ -19,13 +19,9 @@ const operatorHold = /(?<![\p{L}\p{M}\p{N}])HOLD(?![\p{L}\p{M}\p{N}])/iu;
 const signal = /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|incident|question|decision|decided|failed)\b|\?/i;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
-const finalStates = ['landed', 'closed'];
-const protectedKinds = ['land', 'close', 'retire'];
-
 const incident = (task, identity, evidence) => ({
   id: 'incident:' + hash([task.id, ...identity]), kind: 'incident', parent: task.id, owner: task.owner, state: 'unresolved', ...evidence,
 });
-
 const finite = Number.isFinite;
 const fresh = (at, now, limit) => finite(at) && finite(now) && at <= now && now - at <= limit;
 const hasBoundaries = account => typeof account === 'string' && account.startsWith('claude:');
@@ -37,7 +33,6 @@ function meter({ usage, now }, account, name) {
   if (typeof cycle === 'string' && cycle && [start, end, used].every(finite) &&
       start <= window.observed_at && now < end && used >= 0 && used <= 100) return window;
 }
-
 function runtime(owned, { state, events, now }, prior) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history, gap, more } = events?.result ?? {};
@@ -80,16 +75,14 @@ function runtime(owned, { state, events, now }, prior) {
   }
   return { spent: completed + running, completed, stalls };
 }
-
 const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   Array.isArray(gate.passed) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
-
+const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id &&
+  decision.state === 'approved' && isDeepStrictEqual(decision.declaration, task.declaration);
 function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets) {
   const { declaration } = task;
   if (task.hold || !['declared', 'running'].includes(task.state)) return 'held';
-  const approval = rows.get(source?.approval);
-  if (!declaration.scope || approval?.kind !== 'decision' || approval.parent !== task.id || approval.state !== 'approved' ||
-      !isDeepStrictEqual(approval.declaration, declaration) || !isDeepStrictEqual(scope, declaration.scope)) return 'scope';
+  if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !isDeepStrictEqual(scope, declaration.scope)) return 'scope';
   if (!declaration.tree || !declaration.target || source?.target !== declaration.target ||
       source.hull?.verdict !== 'pass' || source.hull.candidate?.tree !== declaration.tree ||
       source.hull.base?.tree !== source.target || !checksPassed(source.gate, declaration.sha, declaration.checks)) return 'evidence';
@@ -132,7 +125,6 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
   }
   return underuse ? 'underuse' : 'admit';
 }
-
 async function check(id, input, rows, save) {
   const task = rows.get(id);
   if (task?.kind !== 'task') return { reason: 'unknown-task' };
@@ -172,43 +164,53 @@ async function check(id, input, rows, save) {
   if (entries.length || !isDeepStrictEqual(previous, shadow)) await save([...entries, { ...task, shadow }]);
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, owned: shadow.owned };
 }
-
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const oid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
-const object = value => value && Object.getPrototypeOf(value) === Object.prototype;
-function measured(snapshot, tree) {
-  return oid(tree) && snapshot?.tree === tree && sha256(snapshot.map) && object(snapshot.findings) &&
-    Object.values(snapshot.findings).every(count => Number.isSafeInteger(count) && count > 0) &&
-    ['structure', 'docs', 'duplicateOwners', 'reachIns', 'components'].every(key =>
-      Number.isSafeInteger(snapshot.totals?.[key]) && snapshot.totals[key] >= 0);
+const measured = (snapshot, tree) => snapshot?.tree === tree && sha256(snapshot?.map);
+export function landingEvidence(d, hull, base, tree) {
+  if (hull?.verdict !== 'pass' || !measured(hull.base, base) ||
+      !measured(hull.candidate, tree) || !Array.isArray(hull.paths) || !Array.isArray(d.paths) || Object.getPrototypeOf(hull.deltas ?? []) !== Object.prototype ||
+      !hull.paths.every(path => path !== '.hull/score.json' && d.paths.includes(path))) return false;
+  if (!Object.keys(hull.deltas).length || !Array.isArray(d.components) || !d.components.every(name => Object.hasOwn(hull.deltas, name))) return false;
+  return Object.entries(hull.deltas).every(([name, delta]) =>
+      ['total', 'production', 'tests'].every(key => Number.isSafeInteger(delta?.[key]) &&
+        (d.components.includes(name) ? delta[key] <= (d.positive?.[name]?.[key] ?? 0) : delta[key] === 0)));
 }
-
-async function authorize(task, rows, input, native) {
-  const { declaration: d, id, owner } = task;
-  if (input.kind === 'retire') {
-    const proof = structuredClone(await native.preservation(id, owner));
-    if (!owner || proof?.task !== id || proof.owner !== owner || proof.stop !== 'confirmed' ||
-        proof.reachable !== true || !['clean', 'saved'].includes(proof.work) ||
-        !Array.isArray(proof.resources)) return;
+function hullProof(cwd, candidate, expected, result, declaration) {
+  const run = (bin, args) => execFileSync(bin, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const rev = ref => run('git', ['rev-parse', '--verify', ref]).trim();
+  try {
+    const checker = fileURLToPath(new URL('../.hull/hull.mjs', import.meta.url));
+    if (createHash('sha256').update(readFileSync(checker)).digest('hex') !== declaration.checker || rev('HEAD^{commit}') !== candidate) return false;
+    const hull = JSON.parse(run(process.execPath, [checker, 'check', '--base', expected]));
+    return rev('HEAD^{commit}') === candidate && landingEvidence(declaration, hull, rev(expected + '^{commit}^{tree}'), rev(result + '^{commit}^{tree}'));
+  } catch { return false; }
+}
+async function preservation(task, native) {
+  const { id, owner } = task;
+  const proof = structuredClone(await native.preservation(id, owner));
+  if (owner && proof?.task === id && proof.owner === owner && proof.stop === 'confirmed' && proof.reachable === true &&
+      ['clean', 'saved'].includes(proof.work) && Array.isArray(proof.resources))
     return { ...proof, kind: 'retire', resources: proof.resources.filter(resource => resource?.task === id && resource.owner === owner) };
-  }
-  const review = rows.get(input.review);
-  if (task.state !== 'reviewed' || review?.kind !== 'decision' || review.parent !== id || review.state !== 'approved' ||
-      !isDeepStrictEqual(d, review.declaration)) return;
-  if (input.kind === 'close') return !d.sha && sha256(input.artifact) && input.artifact === review.artifact ? input.artifact : undefined;
-  if (!d.ref || !oid(d.sha) || !sha256(d.checker) || !Array.isArray(d.paths)) return;
-  const plan = structuredClone(await native.propose(d.ref, d.sha));
-  if (!plan || !isDeepStrictEqual(plan, review.plan)) return;
-  const { hull, gate, ref, expected, result, candidate, base, tree } = plan;
-  if (ref !== d.ref || candidate !== d.sha || !oid(expected) || expected === result || !oid(result) ||
-      !checksPassed(gate, result, d.checks) || hull?.verdict !== 'pass' || hull.checker !== d.checker ||
-      !measured(hull.base, base) || !measured(hull.candidate, tree) || !Array.isArray(hull.paths) ||
-      !hull.paths.every(path => path !== '.hull/score.json' && d.paths.includes(path)) || !object(hull.deltas)) return;
-  if (Object.entries(hull.deltas).every(([name, delta]) => object(delta) && Object.keys(delta).length === 3 &&
-      ['total', 'production', 'tests'].every(key => Number.isSafeInteger(delta[key]) &&
-        delta[key] <= (d.positive?.[name]?.[key] ?? 0)))) return { ...plan, kind: 'land' };
 }
-
+async function clean(task, native, intent) {
+  for (const resource of intent.plan.resources) {
+    const current = await preservation(task, native);
+    if (!current?.resources.some(item => isDeepStrictEqual(item, resource)) || !await native.remove(intent.id, structuredClone(resource))) return 'refused';
+  }
+  return 'cleaned';
+}
+async function authorize(task, rows, input, native) {
+  if (input.kind === 'retire') return preservation(task, native);
+  const review = rows.get(input.review);
+  if (task.state !== 'reviewed' || !approved(task, review)) return;
+  const { declaration: d } = task;
+  if (input.kind === 'close') return !d.sha && sha256(input.artifact) && input.artifact === review.artifact ? input.artifact : undefined;
+  const { expected, result } = review;
+  if (!d.ref || !native.cwd || !oid(expected) || !oid(result) || expected === result || await native.target(d.ref) !== expected ||
+      !checksPassed(await native.gate(result), result, d.checks) || !hullProof(native.cwd, d.sha, expected, result, d)) return;
+  return { kind: 'land', ref: d.ref, expected, result };
+}
 export function helm(store, lock) {
   const edit = run => locked(lock, async () => {
     const book = await store.read();
@@ -229,7 +231,7 @@ export function helm(store, lock) {
         throw Error('invalid record identity');
       if (row.kind === 'task' && (!row.declaration || !states.includes(row.state) || (prior && !isDeepStrictEqual(prior.declaration, row.declaration))))
         throw Error('invalid task declaration or state');
-      if (row.kind === 'task' && row.state !== prior?.state && [row.state, prior?.state].some(state => finalStates.includes(state)))
+      if (row.kind === 'task' && row.state !== prior?.state && [row.state, prior?.state].some(state => state === 'landed' || state === 'closed'))
         throw Error('terminal state requires an action receipt');
       if (row.kind === 'question' && (!Number.isFinite(row.opened) || row.default === undefined)) throw Error('question needs opening time and default');
       if (row.deadline !== undefined && !Number.isFinite(row.deadline)) throw Error('deadline must be a finite timestamp');
@@ -275,34 +277,30 @@ export function helm(store, lock) {
         if (intent.digest !== digest) throw Error('action input changed');
         if (intent.receipt != null) return intent.receipt;
         const { kind } = snapshot;
-        const protectedAction = protectedKinds.includes(kind);
+        const protectedAction = ['land', 'close', 'retire'].includes(kind);
         const update = (entry, state = task.state) => save([{ ...task, state, actions: action ?
           actions.map(item => item.id === actionId ? entry : item) : [...actions, entry] }]);
         if (protectedAction && actions.some(item => item !== action && item.plan != null && item.receipt == null)) return;
         let receipt = action ? await native.lookup(actionId) : null;
         if (receipt === null) {
           if (task.hold) throw Error('work held');
-          if (protectedAction) {
-            const plan = await authorize(task, rows, snapshot, native);
-            if (!plan || (action && !isDeepStrictEqual(plan, intent.plan))) {
-              if (action) await update({ ...intent, receipt: 'refused' });
-              return 'refused';
-            }
-            if (kind === 'close') {
-              await update({ ...intent, receipt: plan }, 'closed');
-              return plan;
-            }
-            intent = { ...intent, plan };
+          const plan = protectedAction ? await authorize(task, rows, snapshot, native) : undefined;
+          if (protectedAction && (!plan || (action && !isDeepStrictEqual(plan, intent.plan)))) {
+            if (action) await update({ ...intent, receipt: 'refused' });
+            return 'refused';
           }
+          if (kind === 'close') {
+            await update({ ...intent, receipt: plan }, 'closed');
+            return plan;
+          }
+          if (plan) intent = { ...intent, plan };
           if (!action) await update(intent);
-          receipt = await native.run(actionId, structuredClone(intent.plan ?? intent.input));
+          receipt = kind === 'retire' ? await clean(task, native, intent) : await native.run(actionId, structuredClone(intent.plan ?? intent.input));
         }
-        let state = task.state;
-        if (receipt != null && kind === 'land' && receipt !== 'refused') {
-          if (receipt !== intent.plan.result || await native.target(intent.plan.ref) !== receipt) return;
-          state = 'landed';
-        }
-        if (receipt != null) await update({ ...intent, receipt }, state);
+        if (receipt == null) return receipt;
+        const landed = kind === 'land' && receipt !== 'refused';
+        if (landed && (receipt !== intent.plan.result || await native.target(intent.plan.ref) !== receipt)) return;
+        await update({ ...intent, receipt }, landed ? 'landed' : task.state);
         return receipt;
       });
     },

@@ -1,14 +1,16 @@
 import { deepEqual, equal, rejects } from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { test } from 'node:test';
-import { helm } from '../src/helm.mjs';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { helm, landingEvidence } from '../src/helm.mjs';
 const task = { id: 'task:1', kind: 'task', state: 'declared', owner: 'agent', declaration: { scope: 'proof' } };
 const question = { id: 'question:1', kind: 'question', state: 'open', opened: 0, default: 'continue' };
 const cases = {
-  'record revision, frozen declaration and question expiry': async ({ api, rows }) => {
+  'record revision, frozen declaration and question expiry': async ({ api, read }) => {
     await rejects(api().write(0, { ...task, hold: 'stale' }), /revision conflict/);
     await rejects(api().write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
     for (const deadline of ['tomorrow', Infinity, NaN])
@@ -17,8 +19,8 @@ const cases = {
     await api().write(1, question);
     equal(await api().expire(question.id, 1799999), undefined);
     equal(await api().expire(question.id, 1800000), 3);
-    deepEqual(rows()[0], { ...task, revision: 1 });
-    deepEqual(rows().slice(1).map(row => [row.state, row.resolution]), [['expired', 'continue']]);
+    deepEqual(read().rows[0], { ...task, revision: 1 });
+    deepEqual(read().rows.slice(1).map(row => [row.state, row.resolution]), [['expired', 'continue']]);
   },
   'frozen action input and concurrent retry': async ({ act, intent, native, store }) => {
     const input = { kind: 'work', settings: { enabled: true } };
@@ -34,21 +36,21 @@ const cases = {
     const receipts = await Promise.all([act(approved), act(approved)]);
     deepEqual([intent().input, intent().receipt, native.runs, receipts], [approved, 'done', 2, ['done', 'done']]);
   },
-  'retry recovers from the authoritative store after cache loss': async ({ api, act, intent, native, rows, store }) => {
+  'retry recovers from the authoritative store after cache loss': async ({ api, act, intent, native, read, store }) => {
     equal(await act(), undefined);
     await api().write(2, question);
     const restarted = api({ read: store.read, write: store.write });
     native.lookup = async () => 'recovered';
     equal(await restarted.act(task.id, 'action', { kind: 'work' }, native), 'recovered');
-    deepEqual([intent().receipt, native.runs, rows()[1].id], ['recovered', 1, question.id]);
+    deepEqual([intent().receipt, native.runs, read().rows[1].id], ['recovered', 1, question.id]);
   },
-  'whole-reply capture, scoped references and HOLD': async ({ api, act, capture, candidates, read }) => {
+  'whole-reply capture, scoped references and HOLD': async ({ api, act, candidates, read }) => {
     await api().write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
     for (const [index, hold] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
       const reply = `promise:1 done; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n${hold} A workaround. A failure. We decided.`;
       await api().write(read().revision, task);
-      deepEqual(await capture(reply), { resolved: ['promise:1'], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' });
-      equal((await capture(reply)).correction, null);
+      deepEqual(await api().stop(task.id, reply, reply), { resolved: ['promise:1'], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' });
+      equal((await api().stop(task.id, reply, reply)).correction, null);
       deepEqual(candidates().slice(index * 8).map(row => [row.state, row.span]), [['resolved', reply], ...Array(7).fill(['unresolved', reply])]);
       await rejects(act(), /work held/);
     }
@@ -88,6 +90,7 @@ const reset = (now, used, credit) => observe(now, [], [], { used, credit, plan: 
 const reserve = [observe(100), request(), { reason: 'admit', underuse: true }];
 const traces = {
   'fresh window admits and underuse advises': [reserve],
+  'same-task approval required to admit': [[observe(100), request(), { reason: 'scope' }]],
   'stale, null, future and inconsistent windows refuse': [{ observed_at: 79 }, null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null }]
     .map(patch => [observe(200, [], [], { patch }), request(), { reason: 'unknown-window' }]),
   'reservation and running identity count once': [reserve,
@@ -129,7 +132,7 @@ const traces = {
     [idle(141), null, { incidents: [['stall', 120]] }]],
 };
 for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ api, read, candidates }) => {
-  await api().write(1, approval);
+  await api().write(1, name === 'same-task approval required to admit' ? { ...approval, parent: 'task:other' } : approval);
   for (const [input, request, expected] of trace) {
     if (typeof input === 'string') await api().write(read().revision, { ...shadowTask, state: input });
     else {
@@ -139,96 +142,119 @@ for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ api, 
     }
   }
 };
-const [previous, moved, result, candidate, base, tree, refreshed] = [...'1234567'].map(ch => ch.repeat(40));
-const [checker, map, artifact] = [...'abc'].map(ch => ch.repeat(64));
-const snapshot = tree => ({ tree, map, findings: {}, totals: { structure: 0, docs: 0, duplicateOwners: 0, reachIns: 0, components: 1 } });
-const hull = { verdict: 'pass', checker, base: snapshot(base), candidate: snapshot(tree), paths: ['src/helm.mjs'],
-  deltas: { helm: { total: 1, production: 1, tests: 0 } }, diagnostics: [] };
-const plan = { ref: 'refs/heads/main', expected: previous, result, candidate, base, tree, hull, gate: { sha: result, passed: ['unit'] } };
-const landing = { scope: 'proof', ref: plan.ref, sha: candidate, checker, paths: [...hull.paths, '.hull/score.json'], checks: ['unit'], positive: hull.deltas };
-const refused = 'refused';
+const repo = mkdtempSync(tmpdir() + '/hull-');
+after(() => rmSync(repo, { recursive: true }));
+const shell = (bin, args) => execFileSync(bin, args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const git = (...args) => shell('git', ['-c', 'user.name=Helm', '-c', 'user.email=helm@example.com', ...args]);
+git('clone', '-q', '--shared', '--no-checkout', fileURLToPath(new URL('..', import.meta.url)), '.');
+git('checkout', '-q', '--detach', 'b892ea15614ef7019addad91f2cc4e05fd419264');
+const [previous, result] = git('rev-parse', 'HEAD^', 'HEAD').split('\n');
+const moved = git('commit-tree', previous + '^{tree}', '-p', previous, '-m', 'target moved');
+const refreshed = git('commit-tree', 'HEAD^{tree}', '-p', moved, '-p', result, '-m', 'rebuilt merge');
+const hull = JSON.parse(shell(process.execPath, ['.hull/hull.mjs', 'check', '--base', previous]));
+const artifact = 'a'.repeat(64);
+const landing = { ...task.declaration, ref: 'refs/heads/main', sha: result, checker: hull.checker,
+  paths: [...hull.paths, '.hull/score.json'], components: ['helm'], positive: hull.deltas, checks: ['unit'] };
+for (const [name, patch] of Object.entries({
+  'wrong base tree': { base: { ...hull.base, tree: hull.candidate.tree } },
+  'wrong candidate tree': { candidate: { ...hull.candidate, tree: hull.base.tree } },
+  'modified score baseline': { paths: ['.hull/score.json'] },
+  'missing delta': { deltas: undefined },
+  'empty delta': { deltas: {} },
+  'unknown verdict': { verdict: 'unknown' },
+})) test('Hull refuses ' + name, () => equal(landingEvidence(landing, { ...hull, ...patch }, hull.base.tree, hull.candidate.tree), false));
 const landTraces = {
   'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
-  'moved target requires fresh proof and conditional update': [[{ at: moved }, refused, 0],
-    [{ review: true, race: previous }, refused, 1], [{ at: moved, review: true, action: 'fresh' }, refreshed, 2, 'landed']],
-  'stale or unknown receipt or checks refuse': [[{ hull: { checker: map } }, refused, 0], [{ hull: { candidate: { ...hull.candidate, map: checker } } }, refused, 0],
-    [{ hull: { verdict: 'unknown' }, review: true }, refused, 0], [{ gate: { sha: candidate, passed: ['unit'] }, review: true }, refused, 0]],
-  'unauthorized path, baseline change or positive delta refuses': [
-    [{ hull: { paths: ['secret'] }, review: true }, refused, 0], [{ hull: { paths: ['.hull/score.json'] }, review: true }, refused, 0],
-    [{ hull: { deltas: { helm: { total: 1, production: 2, tests: -1 } } }, review: true }, refused, 0]],
-  'label and commit note alone refuse': [[{ label: 'approved', note: 'Hull-New: helm allow', noReview: true }, refused, 0]],
-  'interrupted landing stays unknown until receipt and target agree': [[{ lost: true }, undefined, 1], [{}, undefined, 1],
-    [{ recover: true, observed: previous }, undefined, 1], [{ recover: true }, result, 1, 'landed']],
-  'no-code close requires reviewed artifact hash': [[{ kind: 'close' }, refused, 0], [{ kind: 'close', artifact: map }, refused, 0],
+  'moved target requires fresh approval and conditional update': [
+    [{ at: moved }],
+    [{ fresh: true, race: previous }, 'refused', 1],
+    [{ at: moved, fresh: true, action: 'fresh' }, refreshed, 2, 'landed']],
+  'checker binding survives matching approval': [[{ declaration: { checker: artifact } }]],
+  'result tree must match actual merge': [[{ result: moved }]],
+  'same-task approval required to land': [[{ parent: 'task:other' }]],
+  'stale gate refuses': [[{ gateSha: previous }]],
+  'supplied receipt cannot hide positive growth': [[{ declaration: { positive: {} }, hull: { ...hull, deltas: {} } }]],
+  'supplied receipt cannot hide changed paths': [[{ declaration: { paths: [] }, hull: { ...hull, paths: [] } }]],
+  'label and commit note alone refuse': [[{ label: 'approved', note: 'Hull-New: helm allow' }]],
+  'interrupted landing stays unknown until receipt and target agree': [
+    [{ lost: true }, null, 1],
+    [{}, null, 1],
+    [{ recover: true, observed: previous }, null, 1],
+    [{ recover: true }, result, 1, 'landed']],
+  'no-code close requires reviewed artifact hash': [
+    [{ kind: 'close' }],
+    [{ kind: 'close', artifact: hull.checker }],
     [{ kind: 'close', artifact }, artifact, 0, 'closed']],
-  'unknown retirement stop keeps files': [[{ kind: 'retire', stop: 'unknown' }, refused, 0]],
-  'confirmed retirement and preserved work clean only owned files': [[{ kind: 'retire', reachable: false }, refused, 0],
-    [{ kind: 'retire', work: 'dirty' }, refused, 0], [{ kind: 'retire', work: 'saved' }, 'cleaned', 1]],
+  'unknown retirement stop keeps files': [[{ kind: 'retire', stop: 'unknown' }]],
+  'retirement requires reachable commits and preserved work': [
+    [{ kind: 'retire', reachable: false }],
+    [{ kind: 'retire', work: 'dirty' }],
+    [{ kind: 'retire', work: 'saved' }, 'cleaned', 2]],
+  'execution-time stop becomes unknown after intent': [[{ kind: 'retire', loseStop: true }]],
+  'execution-time owner changes before second removal': [[{ kind: 'retire', transfer: true }, 'refused', 1]],
 };
-for (const [name, trace] of Object.entries(landTraces)) cases[name] = async ({ api, read, store }) => {
-  const declaration = trace[0][0].kind === 'close' ? task.declaration : landing;
-  const review = { ...approval, declaration, plan, artifact };
+for (const [name, trace] of Object.entries(landTraces)) cases[name] = async ({ api, act, intent, native, read, store }) => {
+  const [[first]] = trace;
+  const declaration = first.kind === 'close' ? task.declaration : { ...landing, ...first.declaration };
+  const review = { ...approval, declaration, expected: previous, result: first.result ?? result, parent: first.parent ?? task.id, artifact };
   await store.write(1, { revision: 2, rows: [{ ...task, state: 'reviewed', declaration }, review] });
   await rejects(api().write(2, { ...read().rows[0], state: 'landed' }), /requires an action receipt/);
-  const files = new Map([['owned', { id: 'owned', task: task.id, owner: task.owner }],
-    ['foreign', { id: 'foreign', task: task.id, owner: 'other' }], ['other-task', { id: 'other-task', task: 'task:2', owner: task.owner }]]);
+  const files = { owned: task.owner, next: task.owner, foreign: 'other', sibling: task.owner };
   let target = previous;
-  let runs = 0;
-  for (const [step, receipt, effects, state = 'reviewed'] of trace) {
+  for (const [step, receipt = 'refused', effects = 0, state = 'reviewed'] of trace) {
     target = step.at ?? target;
-    const proposedResult = target === moved ? refreshed : result;
-    const proposal = { ...plan, expected: target, result: proposedResult, hull: { ...hull, ...step.hull }, gate: step.gate ?? { ...plan.gate, sha: proposedResult } };
-    if (step.review) await api().write(read().revision, { ...review, plan: proposal });
-    const native = { propose: async () => proposal, target: async () => step.observed ?? target, lookup: async () => step.recover ? result : undefined,
-      preservation: async () => ({ task: task.id, owner: task.owner, stop: step.stop ?? 'confirmed', reachable: step.reachable ?? true,
-        work: step.work ?? 'clean', resources: [...files.values()] }),
-      run: async (actionId, effect) => {
-        deepEqual(effect, read().rows[0].actions.find(item => item.id === actionId).plan);
-        runs++;
-        if (effect.kind === 'land') {
-          target = step.race ?? target;
-          if (target !== effect.expected) return refused;
-          target = effect.result;
-          return step.lost ? undefined : target;
-        }
-        for (const { id } of effect.resources) files.delete(id);
-        return 'cleaned';
-      } };
-    const input = { kind: step.kind ?? 'land', review: step.noReview ? undefined : review.id, artifact: step.artifact, label: step.label, note: step.note };
-    equal(await api().act(task.id, step.action ?? 'land', input, native), receipt);
-    if (receipt === undefined) equal(read().rows[0].actions[0].receipt, undefined);
-    deepEqual([read().rows[0].state, runs, [...files.keys()]], [state, effects, receipt === 'cleaned' ? ['foreign', 'other-task'] : ['owned', 'foreign', 'other-task']]);
+    const stop = () => step.loseStop && read().rows[0].actions?.length ? undefined : step.stop ?? 'confirmed';
+    if (step.fresh) await api().write(read().revision, { ...review, expected: target, result: refreshed });
+    native.gate = async sha => ({ sha: step.gateSha ?? sha, passed: ['unit'] });
+    native.target = async () => step.observed ?? target;
+    native.lookup = async () => step.recover ? result : undefined;
+    native.preservation = async () => ({ task: task.id, owner: task.owner, stop: stop(), reachable: step.reachable ?? true,
+      work: step.work ?? 'clean', resources: Object.entries(files).map(([id, owner]) => ({ id, owner, task: id === 'sibling' ? 'task:2' : task.id })) });
+    native.remove = async (_, resource) => {
+      equal(intent().plan.kind, 'retire');
+      native.runs++;
+      if (stop() !== 'confirmed' || files[resource.id] !== resource.owner || resource.id === 'sibling') return false;
+      if (step.transfer) files.next = 'other';
+      return delete files[resource.id];
+    };
+    native.effect = async effect => {
+      target = step.race ?? target;
+      if (target !== effect.expected) return 'refused';
+      target = effect.result;
+      return step.lost ? undefined : target;
+    };
+    const input = { kind: step.kind ?? 'land', review: step.label ? undefined : review.id, artifact: step.artifact,
+      label: step.label, note: step.note, hull: step.hull };
+    equal(await act(input, step.action), receipt ?? undefined);
+    if (receipt === null) equal(read().rows[0].actions[0].receipt, undefined);
+    const owned = receipt === 'cleaned' ? [] : step.transfer ? ['next'] : ['owned', 'next'];
+    deepEqual([read().rows[0].state, native.runs, Object.keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
-for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
-  const dir = mkdtempSync(tmpdir() + '/helm-');
-  t.after(() => rmSync(dir, { recursive: true }));
-  const file = dir + '/book';
-  const read = () => JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ revision: 1, rows: [{ ...(Object.hasOwn(traces, name) ? shadowTask : task), revision: 1 }] }));
-  const intent = () => read().rows[0].actions[0];
+for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async () => {
+  let book = { revision: 1, rows: [{ ...(Object.hasOwn(traces, name) ? shadowTask : task), revision: 1 }] };
+  const read = () => structuredClone(book);
+  const intent = (id = 'action') => read().rows[0].actions.find(action => action.id === id);
   const store = {
     read,
     write: async (revision, data) => {
       equal(read().revision, revision);
       await store.afterWrite?.();
-      writeFileSync(file, JSON.stringify(data));
+      book = structuredClone(data);
     },
   };
   const native = {
-    runs: 0,
+    runs: 0, cwd: repo,
     lookup: async () => undefined,
     run: async (id, input) => {
-      const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
-      deepEqual(intent(), { id, input, digest });
+      const saved = intent(id);
+      deepEqual(input, saved.plan ?? saved.input);
+      equal(saved.digest, createHash('sha256').update(JSON.stringify(saved.input)).digest('hex'));
       native.runs++;
       return native.effect?.(input);
     },
   };
-  const api = (adapter = store) => helm(adapter, dir + '/lock');
-  const act = (input = { kind: 'work' }) => api().act(task.id, 'action', input, native);
-  const capture = reply => api().stop(task.id, reply, reply);
-  const rows = () => read().rows;
-  const candidates = () => rows().filter(row => row.kind === 'incident');
-  await prove({ api, act, capture, candidates, read, rows, intent, native, store });
+  const api = (adapter = store) => helm(adapter, repo + '/' + name + '.lock');
+  const act = (input = { kind: 'work' }, id = 'action') => api().act(task.id, id, input, native);
+  await prove({ api, act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, store });
 });
