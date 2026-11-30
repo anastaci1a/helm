@@ -1,11 +1,11 @@
 import { deepEqual, equal, rejects } from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { helm, landingEvidence } from '../src/helm.mjs';
 const task = { id: 'task:1', kind: 'task', state: 'declared', owner: 'agent', declaration: { scope: 'proof' } };
 const question = { id: 'question:1', kind: 'question', state: 'open', opened: 0, default: 'continue' };
@@ -13,14 +13,12 @@ const cases = {
   'record revision, frozen declaration and question expiry': async ({ api, read }) => {
     await rejects(api().write(0, { ...task, hold: 'stale' }), /revision conflict/);
     await rejects(api().write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
-    for (const deadline of ['tomorrow', Infinity, NaN])
-      await rejects(api().write(1, { ...question, deadline }), /finite timestamp/);
-    await rejects(api().write(1, { ...question, deadline: 1800001 }), /needs a reason/);
+    for (const deadline of ['tomorrow', Infinity, NaN, 1800001])
+      await rejects(api().write(1, { ...question, deadline }), deadline === 1800001 ? /needs a reason/ : /finite timestamp/);
     await api().write(1, question);
     equal(await api().expire(question.id, 1799999), undefined);
     equal(await api().expire(question.id, 1800000), 3);
-    deepEqual(read().rows[0], { ...task, revision: 1 });
-    deepEqual(read().rows.slice(1).map(row => [row.state, row.resolution]), [['expired', 'continue']]);
+    deepEqual(read().rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
   },
   'frozen action input and concurrent retry': async ({ act, intent, native, store }) => {
     const input = { kind: 'work', settings: { enabled: true } };
@@ -39,9 +37,8 @@ const cases = {
   'retry recovers from the authoritative store after cache loss': async ({ api, act, intent, native, read, store }) => {
     equal(await act(), undefined);
     await api().write(2, question);
-    const restarted = api({ read: store.read, write: store.write });
     native.lookup = async () => 'recovered';
-    equal(await restarted.act(task.id, 'action', { kind: 'work' }, native), 'recovered');
+    equal(await api({ read: store.read, write: store.write }).act(task.id, 'action', { kind: 'work' }, native), 'recovered');
     deepEqual([intent().receipt, native.runs, read().rows[1].id], ['recovered', 1, question.id]);
   },
   'whole-reply capture, scoped references and HOLD': async ({ api, act, candidates, read }) => {
@@ -58,10 +55,9 @@ const cases = {
 };
 const [account, alternate, codex] = ['claude:work', 'claude:personal', 'codex:work'];
 const accounts = Object.fromEntries([account, alternate, codex].map(id => [id, ['seven_day']]));
-const declaration = { scope: 'proof', sha: 'source', tree: 'candidate', target: 'base', checks: ['unit'],
-  accounts, size: 100, rateReview: { id: 'bound', rate: 360 } };
-const shadowTask = { ...task, state: 'running', declaration };
-const approval = { id: 'decision:approval', kind: 'decision', parent: task.id, state: 'approved', declaration };
+const shadowTask = { ...task, state: 'running', declaration: { ...task.declaration, sha: 'source', tree: 'candidate', target: 'base',
+  checks: ['unit'], accounts, size: 100, rateReview: { id: 'bound', rate: 360 } } };
+const approval = { id: 'decision:approval', kind: 'decision', parent: task.id, state: 'approved', declaration: shadowTask.declaration };
 const source = { approval: approval.id, target: 'base', hull: { verdict: 'pass', base: { tree: 'base' }, candidate: { tree: 'candidate' } },
   gate: { sha: 'source', passed: ['unit'] } };
 const running = (id, active_since, account_id = account, activity = 'busy') => ({ id, account_id, active_since, activity, availability: 'running',
@@ -144,9 +140,10 @@ for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ api, 
 };
 const repo = mkdtempSync(tmpdir() + '/hull-');
 after(() => rmSync(repo, { recursive: true }));
+const { execFileSync } = childProcess;
 const shell = (bin, args) => execFileSync(bin, args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const git = (...args) => shell('git', ['-c', 'user.name=Helm', '-c', 'user.email=helm@example.com', ...args]);
-git('clone', '-q', '--shared', '--no-checkout', fileURLToPath(new URL('..', import.meta.url)), '.');
+git('clone', '-q', '--shared', '--no-checkout', import.meta.dirname + '/..', '.');
 git('checkout', '-q', '--detach', 'b892ea15614ef7019addad91f2cc4e05fd419264');
 const [previous, result] = git('rev-parse', 'HEAD^', 'HEAD').split('\n');
 const moved = git('commit-tree', previous + '^{tree}', '-p', previous, '-m', 'target moved');
@@ -155,47 +152,58 @@ const hull = JSON.parse(shell(process.execPath, ['.hull/hull.mjs', 'check', '--b
 const artifact = 'a'.repeat(64);
 const landing = { ...task.declaration, ref: 'refs/heads/main', sha: result, checker: hull.checker,
   paths: [...hull.paths, '.hull/score.json'], components: ['helm'], positive: hull.deltas, checks: ['unit'] };
-for (const [name, patch] of Object.entries({
-  'wrong base tree': { base: { ...hull.base, tree: hull.candidate.tree } },
-  'wrong candidate tree': { candidate: { ...hull.candidate, tree: hull.base.tree } },
-  'modified score baseline': { paths: ['.hull/score.json'] },
-  'missing delta': { deltas: undefined },
-  'empty delta': { deltas: {} },
-  'unknown verdict': { verdict: 'unknown' },
-})) test('Hull refuses ' + name, () => equal(landingEvidence(landing, { ...hull, ...patch }, hull.base.tree, hull.candidate.tree), false));
-const landTraces = {
+for (const [name, patch, components = landing.components, accepted = false] of [
+  ['refuses wrong base tree', { base: { ...hull.base, tree: hull.candidate.tree } }],
+  ['refuses wrong candidate tree', { candidate: { ...hull.candidate, tree: hull.base.tree } }],
+  ['refuses modified score baseline', { paths: ['.hull/score.json'] }],
+  ['refuses missing delta', { deltas: undefined }],
+  ['accepts measured zero delta', { deltas: { helm: { total: 0, production: 0, tests: 0 } } }, [], true],
+  ['refuses empty delta', { deltas: {} }, []],
+  ['refuses unknown verdict', { verdict: 'unknown' }],
+]) test('Hull ' + name, () => equal(landingEvidence({ ...landing, components }, { ...hull, ...patch }, hull.base.tree, hull.candidate.tree), accepted));
+for (const [name, trace] of Object.entries({
   'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
   'moved target requires fresh approval and conditional update': [
     [{ at: moved }],
     [{ fresh: true, race: previous }, 'refused', 1],
     [{ at: moved, fresh: true, action: 'fresh' }, refreshed, 2, 'landed']],
   'checker binding survives matching approval': [[{ declaration: { checker: artifact } }]],
+  'candidate must match before Hull': [[{ declaration: { sha: previous }, moveHead: true }]],
+  'candidate must match after Hull': [[{ moveHead: true }]],
   'result tree must match actual merge': [[{ result: moved }]],
   'same-task approval required to land': [[{ parent: 'task:other' }]],
   'stale gate refuses': [[{ gateSha: previous }]],
-  'supplied receipt cannot hide positive growth': [[{ declaration: { positive: {} }, hull: { ...hull, deltas: {} } }]],
-  'supplied receipt cannot hide changed paths': [[{ declaration: { paths: [] }, hull: { ...hull, paths: [] } }]],
-  'label and commit note alone refuse': [[{ label: 'approved', note: 'Hull-New: helm allow' }]],
+  'supplied receipt cannot hide positive growth': [[{ declaration: { positive: {} }, input: { hull: { ...hull, deltas: {} } } }]],
+  'supplied receipt cannot hide changed paths': [[{ declaration: { paths: [] }, input: { hull: { ...hull, paths: [] } } }]],
+  'label and commit note alone refuse': [[{ input: { review: undefined, label: 'approved', note: 'Hull-New: helm allow' } }]],
   'interrupted landing stays unknown until receipt and target agree': [
     [{ lost: true }, null, 1],
     [{}, null, 1],
     [{ recover: true, observed: previous }, null, 1],
     [{ recover: true }, result, 1, 'landed']],
-  'no-code close requires reviewed artifact hash': [
-    [{ kind: 'close' }],
-    [{ kind: 'close', artifact: hull.checker }],
-    [{ kind: 'close', artifact }, artifact, 0, 'closed']],
-  'unknown retirement stop keeps files': [[{ kind: 'retire', stop: 'unknown' }]],
+  'no-code close requires reviewed artifact hash': [undefined, hull.checker, artifact]
+    .map(hash => [{ input: { kind: 'close', artifact: hash } }, ...(hash === artifact ? [artifact, 0, 'closed'] : [])]),
+  'unknown retirement stop keeps files': [[{ input: { kind: 'retire' }, stop: 'unknown' }]],
   'retirement requires reachable commits and preserved work': [
-    [{ kind: 'retire', reachable: false }],
-    [{ kind: 'retire', work: 'dirty' }],
-    [{ kind: 'retire', work: 'saved' }, 'cleaned', 2]],
-  'execution-time stop becomes unknown after intent': [[{ kind: 'retire', loseStop: true }]],
-  'execution-time owner changes before second removal': [[{ kind: 'retire', transfer: true }, 'refused', 1]],
-};
-for (const [name, trace] of Object.entries(landTraces)) cases[name] = async ({ api, act, intent, native, read, store }) => {
+    [{ input: { kind: 'retire' }, reachable: false }],
+    [{ input: { kind: 'retire' }, work: 'dirty' }],
+    [{ input: { kind: 'retire' }, work: 'saved' }, 'cleaned', 2]],
+  'execution-time stop becomes unknown after intent': [[{ input: { kind: 'retire' }, loseStop: true }]],
+  'execution-time owner changes before second removal': [[{ input: { kind: 'retire' }, transfer: true }, 'refused', 1]],
+})) cases[name] = async ({ api, act, intent, native, read, store, t }) => {
   const [[first]] = trace;
-  const declaration = first.kind === 'close' ? task.declaration : { ...landing, ...first.declaration };
+  if (first.moveHead) {
+    const run = t.mock.method(childProcess, 'execFileSync', (bin, ...args) => {
+      const stdout = execFileSync(bin, ...args);
+      if (bin === process.execPath) git('update-ref', 'HEAD', previous, result);
+      return stdout;
+    });
+    syncBuiltinESMExports();
+    t.after(() => run.mock.restore());
+    t.after(syncBuiltinESMExports);
+    t.after(() => git('update-ref', 'HEAD', result));
+  }
+  const declaration = first.input?.kind === 'close' ? task.declaration : { ...landing, ...first.declaration };
   const review = { ...approval, declaration, expected: previous, result: first.result ?? result, parent: first.parent ?? task.id, artifact };
   await store.write(1, { revision: 2, rows: [{ ...task, state: 'reviewed', declaration }, review] });
   await rejects(api().write(2, { ...read().rows[0], state: 'landed' }), /requires an action receipt/);
@@ -223,38 +231,30 @@ for (const [name, trace] of Object.entries(landTraces)) cases[name] = async ({ a
       target = effect.result;
       return step.lost ? undefined : target;
     };
-    const input = { kind: step.kind ?? 'land', review: step.label ? undefined : review.id, artifact: step.artifact,
-      label: step.label, note: step.note, hull: step.hull };
-    equal(await act(input, step.action), receipt ?? undefined);
+    equal(await act({ kind: 'land', review: review.id, ...step.input }, step.action), receipt ?? undefined);
     if (receipt === null) equal(read().rows[0].actions[0].receipt, undefined);
     const owned = receipt === 'cleaned' ? [] : step.transfer ? ['next'] : ['owned', 'next'];
     deepEqual([read().rows[0].state, native.runs, Object.keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
-for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async () => {
+for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   let book = { revision: 1, rows: [{ ...(Object.hasOwn(traces, name) ? shadowTask : task), revision: 1 }] };
   const read = () => structuredClone(book);
   const intent = (id = 'action') => read().rows[0].actions.find(action => action.id === id);
-  const store = {
-    read,
-    write: async (revision, data) => {
-      equal(read().revision, revision);
-      await store.afterWrite?.();
-      book = structuredClone(data);
-    },
+  const store = { read };
+  store.write = async (revision, data) => {
+    equal(read().revision, revision);
+    await store.afterWrite?.();
+    book = structuredClone(data);
   };
-  const native = {
-    runs: 0, cwd: repo,
-    lookup: async () => undefined,
-    run: async (id, input) => {
-      const saved = intent(id);
-      deepEqual(input, saved.plan ?? saved.input);
-      equal(saved.digest, createHash('sha256').update(JSON.stringify(saved.input)).digest('hex'));
-      native.runs++;
-      return native.effect?.(input);
-    },
+  const native = { runs: 0, cwd: repo, lookup: async () => undefined };
+  native.run = async (id, input) => {
+    const saved = intent(id);
+    deepEqual([input, saved.digest], [saved.plan ?? saved.input, createHash('sha256').update(JSON.stringify(saved.input)).digest('hex')]);
+    native.runs++;
+    return native.effect?.(input);
   };
   const api = (adapter = store) => helm(adapter, repo + '/' + name + '.lock');
   const act = (input = { kind: 'work' }, id = 'action') => api().act(task.id, id, input, native);
-  await prove({ api, act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, store });
+  await prove({ api, act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, store, t });
 });
