@@ -520,24 +520,25 @@ export function helm(host, credential) {
         const { binding, reply, proof, actor, live, outcome } = await step();
         if (!binding) return outcome;
         const { config, model, policy } = proof, abort = new AbortController(), unavailable = { unavailable: true };
-        const { signal } = abort, timer = setTimeout(() => abort.abort(), 1000);
+        const { signal } = abort, timeout = 1000, deadline = performance.now() + timeout;
+        const timer = setTimeout(() => abort.abort(), timeout), timely = () => !signal.aborted && performance.now() < deadline;
         work = (async () => {
           await live();
-          signal.throwIfAborted();
-          const bridge = host.native(structuredClone(actor));
-          let value = nativeValue(await bridge.lookup(structuredClone(binding), signal), binding);
-          if (value === null && !signal.aborted && await host.permits(binding.grant, [...binding.key], binding.digest)) {
+          const bridge = timely() && host.native(structuredClone(actor));
+          const snapshot = receipt => receipt?.value === null || plain(receipt?.value) ? structuredClone(receipt) : undefined;
+          const receive = async (method, ...args) =>
+            timely() ? nativeValue(snapshot(await bridge[method](...args, signal)), binding) : undefined;
+          let value = await receive('lookup', structuredClone(binding));
+          if (value === null && timely() && await host.permits(binding.grant, [...binding.key], binding.digest)) {
             await live();
-            if (!signal.aborted) value = nativeValue(await bridge.submitOnce(structuredClone(binding), structuredClone({ reply, proof }), signal), binding);
+            value = await receive('submitOnce', structuredClone(binding), structuredClone({ reply, proof }));
           }
-          return fields(value, { config, model, policy, complete: value => typeof value === 'boolean' }) ? value : unavailable;
+          return fields(value, { config, model, policy, complete: value => typeof value === 'boolean' }) && timely() ? value : unavailable;
         })().catch(() => unavailable);
         const observed = await Promise.race([work, new Promise(resolve => signal.addEventListener('abort', () => resolve(unavailable), { once: true }))]);
         clearTimeout(timer);
         return (await step({ outcome: observed, claim: binding.digest }, actor)).outcome;
-      } finally {
-        if (release) void work.then(release);
-      }
+      } finally { if (release) void work.then(release); }
     },
     act: (id, actionId, input) => edit('act', [id, actionId, input], async ([id, actionId, snapshot], { rows, save }, actor, live, { cwd }) => {
       const { kind } = snapshot ?? {};
