@@ -9,7 +9,7 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 666 # Bind checked Stop evidence and prove one-save capture and replay.
+budget = 1134 # Bind callers and pin Stop evidence to one recoverable owner book.
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"

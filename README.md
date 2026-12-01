@@ -1,7 +1,7 @@
 # Helm
 
-- `helm(store, lock)` keeps shadow coordination in one revisioned store. Native lookup is scoped to task and action ID. Null means absent and undefined means unknown. Use workflow-pinned Marked.
-- `check(taskId, input)` uses cached usage, state and complete events. Missing boundaries hold transfers. Reset confirmation binds account, plan time, outcome and replacement cycle.
-- Landing approval pins `expected` and `result`, and binds frozen `ref`, `sha`, `checker`, `paths`, `components`, `positive` and `checks`. Helm runs pinned Hull in stable native `cwd`.
-- Helm verifies Git trees and `gate(result)`. Native `run` conditionally updates the ref. Helm checks `target(ref)`. A moved target needs fresh approval. `close` requires the reviewed artifact hash.
-- `preservation(task, owner)` confirms stop, reachability and saved or clean work. Helm rechecks each owned resource. `remove(actionId, resource)` atomically matches ownership and stop before deletion.
+- `helm(host, credential)` authenticates a scoped grant and opens its project and lead's revisioned owner book under the pinned host lock. Offline provisioning certifies registered roots and legacy ownership.
+- `check(taskId, request)` uses trusted usage, state, complete events and the offline policy. Missing boundaries hold transfers. Reset confirmation binds account, plan time, outcome and replacement cycle.
+- Stop commits capture, HOLD and checked intent together. Enrolled turns pin bootstrap, model and judge policy digests. Offline re-bootstrap retains historical archives.
+- Signed landing approval binds `expected`, `result` and the declaration. Helm verifies Git trees, Hull and `gate(result)`. A moved target needs fresh approval. `close` checks the artifact hash.
+- Native calls bind owner, task, action, step, grant and certified legacy namespace. Null means absent and undefined means unknown. Removal requires confirmed stop, ownership and preservation.

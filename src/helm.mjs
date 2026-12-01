@@ -1,12 +1,15 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
-async function locked(path, run) {
-  const fd = openSync(path, 'a');
+import { isDeepStrictEqual as same } from 'node:util';
+async function locked(path, identity, run) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
+    const stat = fstatSync(fd);
+    requireThat(regular(stat) && same(identity, fileIdentity(stat)), 'host lock replaced');
     const child = spawn('flock', ['-x', '-w', '10', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
     if ((await once(child, 'exit'))[0] !== 0) throw Error('host lock unavailable');
     return await run();
@@ -18,6 +21,10 @@ const reference = /\b(task|promise|question|decision|incident):[\w-]+(?:\.[\w-]+
 const operatorHold = /(?<![\p{L}\p{M}\p{N}])HOLD(?![\p{L}\p{M}\p{N}])/iu;
 const signal = /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|incident|question|decision|decided|failed)\b|\?/i;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const digest = value => hash(JSON.stringify(value));
+const plain = value => value != null && Object.getPrototypeOf(value) === Object.prototype;
+const text = value => typeof value === 'string' && Boolean(value);
+const requireThat = (allowed, message = 'scope unavailable') => { if (!allowed) throw Error(message); };
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
 const ordered = (...values) => values.every((value, i) => Number.isFinite(value) && (i === 0 || values[i - 1] <= value));
 const fresh = (at, now, limit) => ordered(at, now) && now - at <= limit;
@@ -88,12 +95,12 @@ function runtime(owned, { state, events, now }, prior) {
 }
 const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
-const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id &&
-  decision.state === 'approved' && isDeepStrictEqual(decision.declaration, task.declaration);
-function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets) {
+const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
+  decision.state === 'approved' && same(decision.declaration, task.declaration);
+function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets, records) {
   const { declaration } = task;
   if (!may(task, ['declared', 'running'])) return 'held';
-  if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !isDeepStrictEqual(scope, declaration.scope)) return 'scope';
+  if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !same(scope, declaration.scope)) return 'scope';
   if (!declaration.tree || !declaration.target || source?.target !== declaration.target ||
       source.hull?.verdict !== 'pass' || !treeMatches(source.hull.candidate, declaration.tree) ||
       !treeMatches(source.hull.base, source.target) || !checksPassed(source.gate, declaration.sha, declaration.checks)) return 'evidence';
@@ -106,7 +113,7 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
   if ([...windows.values()].includes(undefined)) return 'unknown-window';
   const weekly = windows.get('seven_day');
   const receipt = resetReceipts?.[account];
-  const intents = [...rows.values()].map(row => row.shadow?.resets?.[account]).filter(Boolean);
+  const intents = records.map(row => row.shadow?.resets?.[account]).filter(Boolean);
   if (intents.some(intent => !intent.confirmed && (receipt?.at !== intent.at || receipt.account_id !== account ||
       !['reset', 'alreadyRedeemed'].includes(receipt.outcome) || !weekly ||
       weekly.cycle !== receipt.cycle || weekly.cycle === intent.cycle))) return 'reset-unconfirmed';
@@ -134,7 +141,7 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
   }
   return underuse ? 'underuse' : 'admit';
 }
-async function check(id, input, { rows, save, stageOnce }) {
+async function check(id, input, { rows, records, save, stageOnce }) {
   const task = rows.get(id);
   if (task?.kind !== 'task') return { reason: 'unknown-task' };
   const { now, request, policy } = input;
@@ -153,7 +160,7 @@ async function check(id, input, { rows, save, stageOnce }) {
   }
   const remaining = Math.max(0, size - spent);
   for (const claim of owned.values()) claim.remaining = remaining;
-  const reservations = [...rows.values()].flatMap(row => row === task ? [...owned] : Object.entries(row.shadow?.owned ?? {}));
+  const reservations = records.flatMap(row => row === task ? [...owned] : Object.entries(row.shadow?.owned ?? {}));
   const claims = new Map(reservations.filter(([, claim]) => !claim.released));
   const entries = [];
   for (const [id, at] of run.stalls) {
@@ -163,12 +170,12 @@ async function check(id, input, { rows, save, stageOnce }) {
   }
   const resets = structuredClone(previous.resets ?? {});
   const measured = windows(request?.account);
-  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, remaining, measured, resets) : 'observed';
+  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, remaining, measured, resets, records) : 'observed';
   const admitted = verdict === 'admit' || verdict === 'underuse';
   if (verdict === 'reset-due') resets[request.account] = { at: now, cycle: measured.get('seven_day').cycle };
   if (admitted) owned.set(request.id, { account: request.account, after: run.cursor, at: now, remaining });
   const shadow = { at: now, cursor: run.cursor, completed: run.completed, owned: Object.fromEntries(owned), resets, stop };
-  if (entries.length || !isDeepStrictEqual(previous, shadow)) await save([...entries, { ...task, shadow }]);
+  if (entries.length || !same(previous, shadow)) await save([...entries, { ...task, shadow }]);
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, owned: shadow.owned };
 }
 export function landingEvidence(d, hull, base, tree) {
@@ -199,7 +206,7 @@ async function preservation(task, native) {
 async function clean(task, native, intent) {
   for (const resource of intent.plan.resources) {
     const current = await preservation(task, native);
-    if (!current?.resources.some(item => isDeepStrictEqual(item, resource)) || !await native.remove(intent.id, structuredClone(resource))) return 'refused';
+    if (!current?.resources.some(item => same(item, resource)) || !await native.remove(resource)) return 'refused';
   }
   return 'cleaned';
 }
@@ -214,57 +221,259 @@ async function authorize(task, rows, input, native) {
       !checksPassed(await native.gate(result), result, d.checks) || !hullProof(native.cwd, d.sha, expected, result, d)) return;
   return { kind: 'land', ref: d.ref, expected, result };
 }
-function rowBook(store, { rows: records, revision }) {
-  const rows = new Map(records.map(row => [row.id, row]));
+const boundTask = row => row.kind === 'task' ? row.id : row.parent;
+const recordIdentity = row => text(row?.id) && text(row.kind) && row.id.length <= 120 &&
+  row.id.match(reference)?.[0] === row.id && row.id.startsWith(row.kind + ':');
+const protectedFields = ['actions', 'shadow', 'judgments', 'holder', 'approver'];
+function rowBook({ rows: records, revision, owner }, actor, publish) {
+  const owned = row => boundTask(row) === actor.task;
+  const rows = new Map(records.filter(owned).map(row => [row.id, row]));
   const stageOnce = (entries, row) => !rows.has(row.id) && entries.push(row);
-  async function save(entries, expected = revision) {
-    if (expected !== revision) throw Error('revision conflict');
-    for (const row of entries) rows.set(row.id, { ...row, revision: expected + 1 });
-    await store.write(expected, { revision: expected + 1, rows: [...rows.values()] });
+  const cas = expected => requireThat(expected === revision, 'revision conflict');
+  async function save(entries) {
+    const inserted = entries.filter(row => !rows.has(row.id));
+    for (const row of entries) rows.set(row.id, { ...row, revision: revision + 1 });
+    records = [...records.map(row => owned(row) ? rows.get(row.id) : row), ...inserted.map(row => rows.get(row.id))];
+    await publish({ owner, revision: revision + 1, rows: records });
     return ++revision;
   }
-  function write(expected, { judgments: _judgments, ...row }) {
-    const prior = rows.get(row.id);
-    if (row.id.length > 120 || row.id.match(reference)?.[0] !== row.id || !row.id.startsWith(row.kind + ':')) throw Error('invalid record identity');
-    if (row.kind === 'task' && (!valid(taskShape, row) || (prior && !isDeepStrictEqual(prior.declaration, row.declaration))))
+  function write(expected, row) {
+    cas(expected);
+    requireThat(recordIdentity(row), 'invalid record identity');
+    const prior = rows.get(row.id), root = rows.get(actor.task);
+    const isTask = row.kind === 'task';
+    requireThat(isTask ? actor.role === 'lead' && row.id === actor.task && row.owner === actor.worker && row.parent === undefined :
+      root && (row.parent === undefined || row.parent === actor.task) && (row.owner === undefined || row.owner === actor.worker));
+    if (isTask && (!valid(taskShape, row) || (prior && !same(prior.declaration, row.declaration))))
       throw Error('invalid task declaration or state');
-    if (row.kind === 'task' && row.state !== prior?.state && [row.state, prior?.state].some(state => state === 'landed' || state === 'closed'))
+    if (isTask && row.state !== prior?.state && ['landed', 'closed'].some(state => state === row.state || state === prior?.state))
       throw Error('terminal state requires an action receipt');
+    requireThat(!isTask || row.state !== 'reviewed' || prior?.state === 'reviewed');
+    requireThat(protectedFields.every(key => !Object.hasOwn(row, key) || same(row[key], prior?.[key])) &&
+      (!Object.hasOwn(row, 'hold') || same(row.hold, prior?.hold)), 'protected record field');
+    const signed = row.kind === 'decision' && row.state === 'approved';
+    const approver = signed ? actor.subject : undefined;
+    requireThat(signed ? ['lead', 'reviewer'].includes(actor.role) && actor.approval === digest([expected, row]) &&
+      approved(root, { ...row, approver }) : actor.role !== 'reviewer' && !prior?.approver, 'approval requires a bound signer');
     if (row.kind === 'question' && !valid(questionShape, row)) throw Error('question needs opening time and default');
+    if (prior?.kind === 'question') requireThat(row.opened === prior.opened && same(row.default, prior.default) &&
+      (row.deadline === prior.deadline || row.deadline > (prior.deadline ?? prior.opened + 1800000)), 'question terms are frozen');
     if (row.deadline !== undefined && !Number.isFinite(row.deadline)) throw Error('deadline must be a finite timestamp');
     if (row.deadline > row.opened + 1800000 && !row.reason?.trim()) throw Error('extended deadline needs a reason');
-    return save([{ ...row, actions: prior?.actions, shadow: prior?.shadow,
-      ...prior?.judgments && { judgments: prior.judgments } }], expected);
+    const entry = { ...row, ...(!isTask && { parent: actor.task }),
+      ...Object.fromEntries(protectedFields.map(key => [key, prior?.[key]])), approver,
+      hold: (prior?.holder || actor.role !== 'lead') ? prior?.hold : row.hold };
+    return save(signed && row.result && root.state === 'ready' ? [entry, { ...root, state: 'reviewed' }] : [entry]);
   }
-  return { rows, stageOnce, save, write };
+  return { rows, records, stageOnce, save, write, cas };
 }
-// The host supplies shadow enrollment and the checked evidence for that turn.
-export function helm(store, lock, shadow) {
-  const edit = run => locked(lock, async () => run(rowBook(store, await store.read())));
+const scopeOf = ({ project, lead, task }) => [project, lead, task];
+const fileIdentity = ({ dev, ino }) => [dev, ino];
+const regular = stat => stat.isFile() && stat.nlink === 1;
+function directory(path, identity) {
+  const stat = lstatSync(path);
+  requireThat(stat.isDirectory() && realpathSync(path) === path && same(identity, fileIdentity(stat)), 'registered directory unavailable');
+}
+function read(path, expectedHash) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    requireThat(regular(fstatSync(fd)), 'unverified file');
+    const bytes = readFileSync(fd);
+    requireThat(expectedHash === undefined || hash(bytes) === expectedHash, 'bootstrap digest changed');
+    return JSON.parse(bytes);
+  } finally { closeSync(fd); }
+}
+function sync(path) {
+  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { fsyncSync(descriptor); } finally { closeSync(descriptor); }
+}
+function replace(path, value, cut) {
+  const temporary = path + '.tmp';
+  rmSync(temporary, { force: true });
+  writeFileSync(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+  cut(path, 'write');
+  sync(temporary);
+  cut(path, 'file-sync');
+  renameSync(temporary, path);
+  cut(path, 'rename');
+  sync(dirname(path));
+  cut(path, 'directory-sync');
+}
+const fields = (value, schema) => plain(value) && Object.keys(value).every(key => Object.hasOwn(schema, key)) && valid(schema, value);
+const integer = value => Number.isSafeInteger(value) && value >= 0;
+const optional = rule => value => value === undefined || rule(value);
+const pace = { baseline: value => ordered(0, value, 100), quota: value => positive(value) && value <= 100, until: integer, cycle: text };
+const accountPolicy = { band: value => Array.isArray(value) && value.length === 2 && ordered(0, ...value),
+  internal_reset_epoch: optional(integer), resets_left: optional(value => fields(value, { seven_day: integer })),
+  windows: value => plain(value) && Object.entries(value).every(([name, row]) => ['five_hour', 'seven_day'].includes(name) && fields(row, pace)) };
+const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
+  accounts: value => plain(value) && Object.entries(value).every(([id, row]) => /^[\w-]+:[\w-]+$/.test(id) && fields(row, accountPolicy)) };
+function bootstrap(root, cut, roster) {
+  requireThat(sha256(cut) && sha256(roster), 'unbound bootstrap');
+  const value = read(join(root, 'bootstrap-' + cut), cut);
+  requireThat(fields(value, { roster, policy: value => fields(value, configSchema),
+    judge: value => fields(value, { model: sha256, policy: sha256 }) }), 'invalid bootstrap policy');
+  return value;
+}
+function validateBook(book, owner, tasks) {
+  const { rows } = book ?? {};
+  requireThat(plain(book) && same(book.owner, owner) && integer(book.revision) && Array.isArray(rows) &&
+    rows.every(row => recordIdentity(row) && integer(row.revision) && row.revision <= book.revision), 'invalid owner book');
+  const roots = new Map(rows.filter(row => row.kind === 'task').map(row => [row.id, row]));
+  requireThat([...roots.values()].every(row => row.parent === undefined && valid(taskShape, row)), 'invalid task root');
+  requireThat(new Set(rows.map(row => JSON.stringify([boundTask(row), row.id]))).size === rows.length &&
+    rows.every(row => roots.has(boundTask(row)) && roots.get(boundTask(row)).owner === tasks.get(boundTask(row))?.worker), 'ambiguous owner book');
+}
+function importBook(legacy, owner, registration) {
+  requireThat(integer(legacy?.revision) && Array.isArray(legacy.rows) && legacy.rows.every(recordIdentity), 'invalid legacy revision');
+  const rows = legacy.rows.map(row => {
+    const binding = registration.binding(row);
+    const { task, approver } = binding ?? {};
+    requireThat(same([binding?.project, binding?.lead], owner) && registration.tasks.has(task) &&
+      (row.kind === 'task' ? row.id === task && row.parent === undefined : row.parent === undefined || row.parent === task), 'unverified legacy owner');
+    requireThat(row.kind !== 'decision' || row.state !== 'approved' || text(approver) &&
+      (row.approver === undefined || row.approver === approver), 'unverified legacy approval');
+    const actions = row.actions?.map(action => {
+      const grant = binding.action?.(action);
+      requireThat(grant == null || Array.isArray(grant) && grant.length === 6 && grant[5] != null &&
+        grant[1] === registration.tasks.get(task).worker && grant[2] === action.input?.kind &&
+        [grant[0], grant[3], grant[4]].every(text) && action.digest === digest(action.input), 'unverified legacy grant');
+      return { ...action, grant: grant ?? null };
+    });
+    return { ...row, ...(row.kind !== 'task' && { parent: task }), ...(approver && row.kind === 'decision' && { approver }),
+      ...(actions && { actions }) };
+  });
+  const book = { owner, revision: legacy.revision, rows };
+  validateBook(book, owner, registration.tasks);
+  return book;
+}
+const roles = new Map(Object.entries({
+  lead: 'read write check expire act release', worker: 'read write act', reviewer: 'write',
+  hook: 'expire stop', scheduler: 'check expire', replay: 'act', operator: 'hold release',
+}).map(([role, verbs]) => [role, verbs.split(' ')]));
+// Protected offline registration and native authentication are host dependencies.
+export function helm(host, credential) {
+  const { root, identity, lock } = structuredClone({ root: host.root, identity: host.identity, lock: host.lock });
+  const lockPath = join(root, 'helm.lock');
+  const pinned = () => {
+    directory(root, identity);
+    requireThat(same(lock, fileIdentity(lstatSync(lockPath))), 'host lock replaced');
+  };
+  const owners = new Map([...host.owners].map(([key, { binding, offlineImport, ...record }]) =>
+    [key, { ...structuredClone(record), binding, offlineImport }]));
+  const projects = new Map();
+  for (const [key, { aliases, cwd, cut, roster }] of owners) {
+    const owner = JSON.parse(key);
+    requireThat(Array.isArray(owner) && owner.length === 2 && owner.every(text) &&
+      aliases.has(cwd) && sha256(cut) && sha256(roster), 'invalid owner registration');
+    for (const alias of aliases.values()) {
+      const directoryKey = JSON.stringify(alias), project = owner[0];
+      requireThat(!projects.has(directoryKey) || projects.get(directoryKey) === project, 'ambiguous project registration');
+      projects.set(directoryKey, project);
+    }
+  }
+  const edit = (verb, input, run) => {
+    const snapshot = structuredClone(input);
+    directory(root, identity);
+    return locked(lockPath, lock, async () => {
+      const actor = structuredClone(await host.authenticate(credential));
+      requireThat(roles.get(actor?.role)?.includes(verb) && text(actor.subject));
+      const live = async () => {
+        requireThat(same(actor, await host.authenticate(credential)));
+        pinned();
+      };
+      const owner = scopeOf(actor).slice(0, 2), ownerKey = JSON.stringify(owner);
+      const registration = owners.get(ownerKey), task = registration?.tasks.get(actor.task);
+      requireThat(scopeOf(actor).every(text) && text(task?.worker) && actor.worker === task.worker &&
+        (actor.role !== 'lead' || actor.subject === actor.lead) &&
+        (!['worker', 'hook'].includes(actor.role) || actor.subject === actor.worker));
+      const cwd = actor.cwd ?? registration.cwd;
+      requireThat(registration.aliases.has(cwd));
+      directory(cwd, registration.aliases.get(cwd));
+      pinned();
+      sync(root);
+      const active = bootstrap(root, registration.cut, registration.roster);
+      const path = join(root, 'book-' + hash(ownerKey) + '.json');
+      const publish = async next => {
+        await host.beforeWrite?.();
+        await live();
+        replace(path, next, host.cut ?? (() => {}));
+      };
+      let book;
+      try { book = read(path); }
+      catch (error) {
+        if (error.code !== 'ENOENT' || !registration.offlineImport) throw error;
+        requireThat(actor.role === 'lead' && verb === 'read');
+        book = importBook(await registration.offlineImport(), owner, registration);
+        await publish(book);
+      }
+      validateBook(book, owner, registration.tasks);
+      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd });
+    });
+  };
   return {
-    write: (expected, row) => edit(book => book.write(expected, row)),
-    check: (id, input) => edit(check.bind(null, id, structuredClone(input))),
-    expire: (id, now) => edit(({ rows, save }) => {
+    read: id => edit('read', id, (id, { rows }) => rows.get(id)),
+    write: (expected, row) => edit('write', [expected, row], (input, book) => book.write(...input)),
+    hold: (expected, reason) => edit('hold', [expected, reason], ([expected, reason], { rows, save, cas }, actor) => {
+      cas(expected);
+      const task = rows.get(actor.task);
+      requireThat(task && text(reason) && (!task.holder || task.holder === actor.subject));
+      return save([{ ...task, hold: reason, holder: actor.subject }]);
+    }),
+    release: expected => edit('release', expected, (expected, { rows, save, cas }, actor) => {
+      cas(expected);
+      const task = rows.get(actor.task);
+      requireThat(task?.hold && (task.holder ? task.holder === actor.subject && actor.role === 'operator' : actor.role === 'lead'));
+      return save([{ ...task, hold: undefined, holder: undefined }]);
+    }),
+    check: (id, request) => edit('check', [id, request], async ([id, request], book, actor, live, { active: { policy } }) => {
+      requireThat(id === actor.task && actor.observation === digest(request ?? null) && (!request || actor.role === 'lead'));
+      if (!book.rows.has(id)) return { reason: 'unknown-task' };
+      const observed = structuredClone(await host.observe(actor, structuredClone(request)));
+      await live();
+      return check(id, { ...observed, request, policy }, book);
+    }),
+    expire: (id, now) => edit('expire', [id, now], ([id, now], { rows, save }, actor) => {
+      requireThat(id === actor.action && Number.isFinite(now) && now === actor.now);
       const row = rows.get(id);
       if (row?.kind === 'question' && row.state === 'open' && now >= (row.deadline ?? row.opened + 1800000))
         return save([{ ...row, state: 'expired', resolution: row.default }]);
     }),
-    stop: (id, replyId, reply) => edit(async ({ rows, save, stageOnce }) => {
+    stop: (id, replyId, reply) => edit('stop', [id, replyId, reply], async ([id, replyId, reply], { rows, save, stageOnce }, actor, live,
+        { registration, active }) => {
       const task = rows.get(id);
-      const proof = shadow && structuredClone(await shadow.checkedReply?.(id, replyId));
-      let key, digest;
+      requireThat(id === actor.task && task && text(replyId) && typeof reply === 'string' && text(actor.turn) &&
+        actor.protocol === 'v1' && actor.protocol === registration.tasks.get(id).protocol, 'unbound shadow reply');
+      const replyHash = digest(reply);
+      requireThat(same(actor.reply, [replyId, replyHash]), 'unbound shadow reply');
+      const shadow = actor.enrollment === 'shadow';
+      const turnKey = [...scopeOf(actor), 'judge', actor.turn];
+      const turnEntries = task.judgments?.filter(item => same(item.key.slice(0, 5), turnKey)) ?? [];
+      requireThat(shadow || actor.enrollment === 'legacy' && actor.cut === undefined && !turnEntries.length, 'unbound shadow reply');
+      let key, proof, grant;
       if (shadow) {
-        if (task?.kind !== 'task' || typeof reply !== 'string') throw Error('unbound shadow reply');
-        digest = hash(JSON.stringify(reply));
-        if (!proof || proof.task !== id || proof.reply !== replyId || proof.digest !== digest ||
-            ![proof.project, proof.lead, proof.turn, proof.model, proof.policy, proof.config]
-              .every(value => typeof value === 'string' && value) ||
-            !Array.isArray(proof.records) || !Array.isArray(proof.receipts)) throw Error('unbound shadow reply');
-        key = [proof.project, proof.lead, id, 'judge', proof.turn, replyId];
-        const previous = task.judgments?.find(item => isDeepStrictEqual(item.key, key));
-        if (previous && previous.digest !== digest) throw Error('reply changed');
-        if (previous && !isDeepStrictEqual(previous.proof, proof)) throw Error('evidence changed');
-        if (previous) return structuredClone({ ...previous.result, hold: previous.result.hold, correction: null });
+        const current = actor.cut === registration.cut && actor.roster === registration.roster;
+        requireThat(current || sha256(actor.cut) && registration.history?.get(actor.cut) === actor.roster, 'unbound bootstrap');
+        const { judge } = current ? active : bootstrap(root, actor.cut, actor.roster);
+        const binding = { project: actor.project, lead: actor.lead, task: id, turn: actor.turn, reply: replyId,
+          issuer: actor.subject, config: actor.cut, ...judge };
+        requireThat(text(actor.grant), 'unbound shadow reply');
+        grant = actor.grant;
+        proof = structuredClone(await host.checkedReply?.(structuredClone(actor)));
+        await live();
+        requireThat(valid(binding, proof) && proof.digest === replyHash &&
+          Array.isArray(proof.records) && proof.records.every(row => Array.isArray(row) && row.length === 3 &&
+            text(row[0]) && integer(row[1]) && sha256(row[2])) &&
+          Array.isArray(proof.receipts) && proof.receipts.every(sha256), 'unbound shadow reply');
+        key = [...turnKey, replyId];
+        requireThat(turnEntries.every(item => valid(judge, item.proof) && item.proof.config === actor.cut), 'judge binding changed');
+        const previous = turnEntries.find(item => same(item.key, key));
+        if (previous) {
+          requireThat(previous.grant === grant);
+          requireThat(previous.digest === replyHash, 'reply changed');
+          requireThat(same(previous.proof, proof), 'evidence changed');
+          return { ...previous.result, hold: previous.result.hold, correction: null };
+        }
       }
       let hold = task.hold;
       const resolved = new Set();
@@ -279,49 +488,66 @@ export function helm(store, lock, shadow) {
         if (stageOnce(entries, incident(task, proof ? [...key, index] : [replyId, index], { state, index, span: reply })) && held) hold ||= 'HOLD';
       }
       const result = { resolved: [...resolved], hold, correction: entries.some(entry => entry.state === 'unresolved') ? 'Record a disposition for captured candidates.' : null };
-      if (proof) entries.push({ ...task, hold, judgments: [...task.judgments ?? [], { key, digest, proof, reply, result }] });
+      if (proof) entries.push({ ...task, hold, judgments: [...task.judgments ?? [], { key, grant, digest: replyHash, proof, reply, result }] });
       else if (hold !== task.hold) entries.push({ ...task, hold });
       if (entries.length) await save(entries);
-      return proof ? structuredClone(result) : result;
+      return result;
     }),
-    act(id, actionId, input, native) {
-      const snapshot = structuredClone(input);
-      return edit(async ({ rows, save }) => {
-        const task = rows.get(id);
-        if (task?.kind !== 'task') throw Error('task unavailable');
-        const actions = task.actions ?? [];
-        const action = actions.find(action => action.id === actionId);
-        const digest = hash(JSON.stringify(snapshot));
-        let intent = action ?? { id: actionId, digest, input: snapshot };
-        if (intent.digest !== digest) throw Error('action input changed');
-        if (intent.receipt != null) return intent.receipt;
-        const { kind } = snapshot;
-        const protectedAction = ['land', 'close', 'retire'].includes(kind);
-        const update = (entry, state = task.state) => save([{ ...task, state, actions: action ?
-          actions.map(item => item.id === actionId ? entry : item) : [...actions, entry] }]);
-        if (protectedAction && actions.some(item => item !== action && item.plan != null && item.receipt == null)) return;
-        let receipt = action ? await native.lookup(actionId) : null;
-        if (receipt === null) {
-          if (task.hold) throw Error('work held');
-          const plan = protectedAction ? await authorize(task, rows, snapshot, native) : undefined;
-          if (protectedAction && (!plan || (action && !isDeepStrictEqual(plan, intent.plan)))) {
-            if (action) await update({ ...intent, receipt: 'refused' });
-            return 'refused';
-          }
-          if (kind === 'close') {
-            await update({ ...intent, receipt: plan }, 'closed');
-            return plan;
-          }
-          if (plan) intent = { ...intent, plan };
-          if (!action) await update(intent);
-          receipt = kind === 'retire' ? await clean(task, native, intent) : await native.run(actionId, structuredClone(intent.plan ?? intent.input));
+    act: (id, actionId, input) => edit('act', [id, actionId, input], async ([id, actionId, snapshot], { rows, save }, actor, live, { cwd }) => {
+      const { kind } = snapshot ?? {};
+      const replay = actor.role === 'replay', issuer = replay ? actor.issuer : actor.subject;
+      const protectedAction = ['land', 'close', 'retire'].includes(kind);
+      requireThat(id === actor.task && actionId === actor.action && text(actionId) && actor.operation === kind &&
+        (protectedAction ? actor.role === 'lead' || replay : kind === 'work') && [issuer, actor.turn, actor.grant].every(text));
+      const task = rows.get(id);
+      requireThat(task?.kind === 'task', 'task unavailable');
+      const actions = task.actions ?? [], action = actions.find(action => action.id === actionId);
+      const key = [...scopeOf(actor), 'act', actionId], inputHash = digest(snapshot);
+      const grant = [issuer, actor.worker, kind, actor.turn, actor.grant, actor.legacy ?? null];
+      requireThat(!replay || action, 'scope unavailable');
+      if (action && action.grant === null) return;
+      requireThat(action ? same(action.grant, grant) && (!action.key || same(action.key, key)) : actor.legacy === undefined);
+      let intent = action ?? { id: actionId, key, grant, digest: inputHash, input: snapshot };
+      requireThat(intent.digest === inputHash, 'action input changed');
+      if (intent.receipt != null) return intent.receipt;
+      const adapter = host.native(actor);
+      const call = async (method, step, ...args) => {
+        await live();
+        const binding = { key: [...key, ...step], digest: inputHash, grant };
+        const proof = await adapter[method](structuredClone(binding), ...args);
+        await live();
+        return same(proof?.key, binding.key) && same(proof.grant, grant) && proof.digest === inputHash ? proof.value : undefined;
+      };
+      const permit = async () => requireThat(await host.permits(structuredClone(grant), [...key], inputHash));
+      const native = { cwd, target: ref => call('target', ['target', ref], ref),
+        gate: sha => call('gate', ['gate', sha], sha), preservation: (id, owner) => call('preservation', ['preservation'], id, owner),
+        remove: async resource => { await permit(); return call('remove', ['remove', resource.id], structuredClone(resource)); } };
+      const update = (entry, state = task.state) => save([{ ...task, state, actions: action ?
+        actions.map(item => item.id === actionId ? entry : item) : [...actions, entry] }]);
+      if (protectedAction && actions.some(item => item !== action && item.plan != null && item.receipt == null)) return;
+      let receipt = action ? await call('lookup', []) : null;
+      if (receipt === null) {
+        if (task.hold) throw Error('work held');
+        await permit();
+        const plan = protectedAction ? await authorize(task, rows, snapshot, native) : undefined;
+        if (protectedAction && (!plan || (action && !same(plan, intent.plan)))) {
+          if (action) await update({ ...intent, receipt: 'refused' });
+          return 'refused';
         }
-        if (receipt == null) return receipt;
-        const landed = kind === 'land' && receipt !== 'refused';
-        if (landed && (receipt !== intent.plan.result || await native.target(intent.plan.ref) !== receipt)) return;
-        await update({ ...intent, receipt }, landed ? 'landed' : task.state);
-        return receipt;
-      });
-    },
+        if (kind === 'close') {
+          await update({ ...intent, receipt: plan }, 'closed');
+          return plan;
+        }
+        if (plan) intent = { ...intent, plan };
+        if (!action) await update(intent);
+        await permit();
+        receipt = kind === 'retire' ? await clean(task, native, intent) : await call('run', [], structuredClone(intent.plan ?? intent.input));
+      }
+      if (receipt == null) return receipt;
+      const landed = kind === 'land' && receipt !== 'refused';
+      if (landed && (receipt !== intent.plan.result || await native.target(intent.plan.ref) !== receipt)) return;
+      await update({ ...intent, receipt }, landed ? 'landed' : task.state);
+      return receipt;
+    }),
   };
 }
