@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, verify } from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const { Marked } = createRequire(import.meta.url)('marked');
@@ -14,21 +14,30 @@ const markdown = new Marked({ gfm: true, extensions: [{
   },
 }] });
 
+const slug = text => text.toLowerCase().replace(/<[^>]*>/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/[^\p{L}\p{N}_\-\s]/gu, '').replace(/ /g, '-');
+function localTarget(file, href) {
+  const [location, hash] = href.split('#'), decoded = decodeURIComponent(location.split('?')[0]);
+  if (/[\\\0]/.test(decoded)) throw new Error('invalid local path');
+  const target = !decoded ? file : decoded.startsWith('/') ? path.posix.normalize(decoded).slice(1) || '.'
+    : path.posix.join(path.posix.dirname(file), decoded);
+  return { target, hash: hash ? decodeURIComponent(hash) : '' };
+}
+const markdownPage = file => /\.(md|markdown|mdown|mkd|mkdn|mkdown)$/i.test(file);
 const scoreFile = '.hull/score.json', mapFile = '.hull/map.toml';
 const boundaryFields = ['commands', 'config', 'deps', 'public', 'uses'];
 const quoted = /"(?:[^"\\\n]|\\(?:["\\bfnrt]|u[0-9a-fA-F]{4}))*"/.source;
 const section = '\\[components\\.([a-z][a-z0-9_-]*)\\]';
 const assignment = '([a-z]+)[ \\t]*=[ \\t]*(' + quoted + '|\\[(?:' + quoted + '|[\\s,])*\\]|\\d+)';
 const mapRow = new RegExp('^(?:' + section + '|' + assignment + ')[ \\t]*(?:\\n|$)');
-const textList = value => Array.isArray(value) && value.every(item =>
-  typeof item === 'string' && item.trim() === item && item.length > 0 && !/[\x00-\x1f]/.test(item));
+const textList = (value, accepts = Boolean) => Array.isArray(value) && value.every(item =>
+  typeof item === 'string' && item.trim() === item && item.length > 0 && !/[\x00-\x1f]/.test(item) && accepts(item));
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const relative = file => typeof file === 'string' && !/[\x00-\x1f\\]/.test(file) &&
   file.split('/').every(piece => piece && piece !== '.' && piece !== '..');
 const pattern = value => relative(value) && value.split('/').every((piece, index, pieces) =>
   !piece.includes('*') || piece === '*' || (piece === '**' && index === pieces.length - 1));
-const pathList = value => textList(value) && value.every(pattern);
-function parseMap(source, migration) {
+function parseMap(source, files, migration) {
   const uncomment = token => token.startsWith('#') ? '' : token;
   let input = source.replace(/\r\n/g, '\n').replace(/"(?:[^"\\\n]|\\.)*"|#[^\n]*/g, uncomment).trim();
   const components = Object.create(null), top = Object.create(null);
@@ -42,25 +51,29 @@ function parseMap(source, migration) {
     else table[key] = JSON.parse(value.replace(/,\s*\]$/, ']'));
     input = input.slice(match.length).trimStart();
   }
-  assert(Object.keys(top).length === 1 && pathList(top.docs), 'map needs a top-level docs array of path patterns');
+  assert(Object.keys(top).every(key => key === 'docs' && textList(top.docs, pattern)), 'invalid legacy docs declaration');
   assert(Object.keys(components).length, 'map needs at least one component');
   const lists = ['names', ...boundaryFields], lineTypes = ['production', 'tests'];
-  const fields = ['role', 'paths', 'budget', 'page', ...lineTypes, ...lists];
+  const fields = ['role', 'paths', 'budget', 'productionbudget', 'page', 'nonhandwritten', ...lineTypes, ...lists];
   const declaredProduction = Object.values(components).flatMap(component => component.production ?? []);
   for (const [name, component] of Object.entries(components)) {
-    const { role, paths, budget, page } = component;
+    const { role, paths, budget, productionbudget, page } = component;
     assert(Object.keys(component).every(key => fields.includes(key)) &&
       textList([role]) && (migration || /^[a-z][a-z0-9-]*$/.test(role)) &&
-      pathList(paths) && paths.length && count(budget) &&
+      textList(paths, pattern) && paths.length && count(budget ?? productionbudget) &&
+      (budget === undefined || productionbudget === undefined) &&
       lists.every(key => !Object.hasOwn(component, key) || textList(component[key])) &&
-      (page === undefined || (relative(page) && page.endsWith('.md'))), 'invalid map fields for component ' + name);
+      (page === undefined || (relative(page) && markdownPage(page))), 'invalid map fields for component ' + name);
     for (const field of lineTypes) {
       if (migration) component[field] ??= migration[name]?.[field] ?? [];
-      assert(pathList(component[field]) && (migration || !component[field].some(glob => addsCoverage(paths, glob))),
+      assert(textList(component[field], pattern) && (migration || !component[field].some(glob => addsCoverage(paths, glob))),
         'invalid ' + field + ' paths for component ' + name);
     }
+    if (component.nonhandwritten !== undefined) assert(textList(component.nonhandwritten, file =>
+      relative(file) && matches(paths, file) && files.get(file)?.bytes), 'invalid nonhandwritten paths for component ' + name);
+    for (const key of ['deps', 'public', 'uses', 'nonhandwritten']) if (component[key]) component[key] = new Set(component[key]);
   }
-  return { docs: top.docs, components, declaredProduction };
+  return { components, declaredProduction };
 }
 function pathsAgree(left, right, relation = 'contains') {
   const a = left.split('/'), b = right.split('/');
@@ -72,28 +85,27 @@ function pathsAgree(left, right, relation = 'contains') {
   }
   return a.length === b.length;
 }
+const matches = (patterns, value, relation = 'literal') => patterns.some(glob => pathsAgree(glob, value, relation));
 function addsCoverage(previous, glob) {
-  while (!previous.some(old => pathsAgree(old, glob))) {
-    if (!glob.endsWith('**')) return true;
-    // Split ** into one segment and a deeper tail. Fixed names cannot cover every * value.
-    const oneLevel = glob.slice(0, -1);
-    if (!previous.some(old => pathsAgree(old, oneLevel))) return true;
-    glob = oneLevel + '/**';
+  while (!matches(previous, glob, 'contains')) {
+    // A recursive tail covers one segment and all deeper tails.
+    const level = glob.slice(0, -1);
+    if (!glob.endsWith('**') || !matches(previous, level, 'contains')) return true;
+    glob = level + '/**';
   }
   return false;
 }
 
-const gitRead = (root, args, encoding, input) => execFileSync('git', args, {
+const git = (root, args, encoding = 'utf8', input) => execFileSync('git', args, {
   cwd: root, encoding, input, maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'],
 });
-const git = (root, ...args) => gitRead(root, args, 'utf8');
 const digestOf = file => file.digest ??= createHash('sha256').update(file.bytes).digest('hex');
 const blob = (mode, bytes) => mode === '120000'
   ? { mode, link: bytes.toString('utf8'), linkHash: 'link:' + digestOf({ bytes }) }
   : { mode, bytes };
 function inventory(root, tree, strictPaths = false) {
   const decoder = strictPaths && new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-  const list = (...args) => (decoder ? decoder.decode(gitRead(root, args)) : git(root, ...args)).split('\0').filter(Boolean);
+  const list = (...args) => (decoder ? decoder.decode(git(root, args, null)) : git(root, args)).split('\0').filter(Boolean);
   const files = new Map(), blobs = [], names = new Set();
   for (const row of tree ? list('ls-tree', '-rz', tree) : list('ls-files', '-z', '--stage')) {
     const tab = row.indexOf('\t'), file = row.slice(tab + 1);
@@ -103,15 +115,26 @@ function inventory(root, tree, strictPaths = false) {
     else if (tree) blobs.push([mode, oid, file]);
     else names.add(file);
   }
-  if (tree) return readBlobs(root, files, blobs);
-  for (const file of list('ls-files', '-z', '--others', '--exclude-standard')) names.add(file);
-  for (const file of [...names].sort()) {
-    if (files.has(file)) continue;
-    const absolute = path.join(root, file);
-    const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
-    if (stat?.isSymbolicLink()) files.set(file, blob('120000', fs.readlinkSync(absolute, { encoding: 'buffer' })));
-    else if (stat?.isFile() && fs.realpathSync(absolute) === absolute)
-      files.set(file, blob(stat.mode & 0o100 ? '100755' : '100644', fs.readFileSync(absolute)));
+  if (tree && blobs.length) {
+    // Read raw blobs so checkout filters and export attributes cannot change the measurement.
+    const body = git(root, ['cat-file', '--batch'], null, blobs.map(([, oid]) => oid).join('\n') + '\n');
+    let start = 0;
+    for (const [mode, oid, file] of blobs) {
+      const end = body.indexOf(10, start);
+      const size = Number(body.toString('ascii', start, end).split(' ')[2]);
+      if (!count(size) || size >= body.length - end) throw new Error('unreadable Git blob ' + oid);
+      files.set(file, blob(mode, body.subarray(end + 1, end + 1 + size)));
+      start = end + size + 2;
+    }
+  } else if (!tree) {
+    for (const file of list('ls-files', '-z', '--others', '--exclude-standard')) names.add(file);
+    for (const file of [...names.difference(files)].sort()) {
+      const absolute = path.join(root, file);
+      const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) files.set(file, blob('120000', fs.readlinkSync(absolute, { encoding: 'buffer' })));
+      else if (stat?.isFile() && fs.realpathSync(absolute) === absolute)
+        files.set(file, blob(stat.mode & 0o100 ? '100755' : '100644', fs.readFileSync(absolute)));
+    }
   }
   return files;
 }
@@ -120,17 +143,12 @@ const text = (files, file) => regularFile(file, files.get(file)?.bytes).toString
 const contentId = file => file?.bytes ? digestOf(file) : file?.gitlink ?? file?.linkHash;
 const fileId = file => file && file.mode + ':' + contentId(file);
 const union = (before, after) => new Set([...(before?.keys() ?? []), ...after.keys()]);
-function lines(bytes) {
-  if (bytes.includes(0) || !bytes.length) return 0;
-  let total = bytes.at(-1) === 10 ? 0 : 1;
-  for (const byte of bytes) if (byte === 10) total++;
-  return total;
-}
+const lines = bytes => bytes.includes(0) ? 0 : bytes.reduce(
+  (total, byte) => total + Number(byte === 10), Number(bytes.length > 0 && bytes.at(-1) !== 10));
 function boundaries(entries, components, report) {
-  const claims = new Map(), paths = [], exportsByOwner = new Map();
+  const claims = new Map(), paths = [];
   const duplicate = report('duplicateOwners'), issue = report('structure'), reach = report('reachIns');
   for (const [owner, component] of entries) {
-    if (component.public) exportsByOwner.set(owner, new Set(component.public));
     for (const [kind, values] of [['role', [component.role]], ['command', component.commands],
       ['config', component.config], ['name', component.names]]) for (const value of values ?? []) {
       const key = kind + ':' + value;
@@ -150,22 +168,19 @@ function boundaries(entries, components, report) {
   const unverified = (owner, detail) => issue('unverified_coverage', detail, undefined, [owner]);
   for (const [caller, component] of entries) {
     for (const field of boundaryFields) if (!component[field]) unverified(caller, 'missing ' + field);
-    const deps = new Set(component.deps);
-    for (const dep of deps) if (!components[dep]) unverified(caller, 'unknown dependency ' + dep);
-    const exported = exportsByOwner.get(caller), used = new Set(component.uses);
-    for (const name of union(exported, used)) {
+    for (const dep of component.deps ?? []) if (!components[dep]) unverified(caller, 'unknown dependency ' + dep);
+    for (const name of union(component.public, component.uses ?? [])) {
       const owners = claims.get(name);
       const owner = owners?.size === 1 && !name.startsWith('role:') && owners.values().next().value;
-      if (exported?.has(name) && owner !== caller) unverified(caller, 'unowned public name ' + name);
-      if (!used.has(name)) continue;
+      if (component.public?.has(name) && owner !== caller) unverified(caller, 'unowned public name ' + name);
+      if (!component.uses?.has(name)) continue;
       if (!owner) unverified(caller, 'unresolved use ' + name);
-      else if (caller !== owner && ((component.deps && !deps.has(owner)) ||
-        exportsByOwner.get(owner)?.has(name) === false))
+      else if (caller !== owner && ((component.deps && !component.deps.has(owner)) ||
+        components[owner].public?.has(name) === false))
         reach('reach_in', [caller, name], 'owner ' + owner, [caller, owner]);
     }
   }
 }
-const matches = (patterns, file) => patterns.some(glob => pathsAgree(glob, file, 'literal'));
 function structure(files, components, entries, ownersOf, add) {
   const totals = new Map(entries.map(([name]) => [name, { total: 0, production: 0, tests: 0 }]));
   for (const [file, { bytes }] of files) {
@@ -178,53 +193,44 @@ function structure(files, components, entries, ownersOf, add) {
       const { production, tests } = components[name], counts = totals.get(name);
       const isProduction = matches(production, file), isTest = matches(tests, file);
       if (isProduction && isTest) throw new Error('overlapping production and test paths for ' + name + ': ' + file);
-      counts.total += length;
+      if (!components[name].nonhandwritten?.has(file)) counts.total += length;
       if (isProduction || isTest) counts[isProduction ? 'production' : 'tests'] += length;
     }
   }
-  for (const [name, { budget }] of entries) {
+  for (const [name, { budget, productionbudget }] of entries) {
     const { total, production, tests } = totals.get(name);
-    if (total > budget) add('budget_overrun', name, total + ' lines > ' + budget, [name]);
+    const used = budget === undefined ? production : total, limit = budget ?? productionbudget;
+    if (used > limit) add('budget_overrun', name, used + ' lines > ' + limit, [name]);
     if (tests > production) add('test_proportion', name, tests + ' test lines > ' + production + ' production lines', [name]);
   }
   return totals;
 }
 
-const slug = text => text.toLowerCase().replace(/<[^>]*>/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-  .replace(/[^\p{L}\p{N}_\-\s]/gu, '').replace(/ /g, '-');
-const words = text => text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/<[^>]*>/g, '')
-  .trim().split(/\s+/).filter(Boolean).length;
-function prose(body, tokens, report) {
-  const content = body.replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '');
+const words = text => text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/<[^>]*>/g, '').match(/\S+/g)?.length ?? 0;
+function prose(content, tokens, report) {
   function limit(text, size, label) {
     const length = words(text);
     if (length >= size) report(label + ' has ' + length + ' words: ' + text.slice(0, 70));
   }
-  function visit(tokens) {
-    for (const token of tokens) {
-      const { type, text } = token;
-      if (type === 'paragraph') limit(text, 60, 'paragraph');
-      if (type === 'list') for (const item of token.items) limit(item.text, 30, 'bullet');
-      if (type === 'table') for (const cell of token.rows.flat()) limit(cell.text, 60, 'table cell');
-      if (type === 'blockquote') visit(token.tokens);
-      if (type === 'code' && /[=∇∈]/.test(text) && (!token.lang || token.lang === 'text'))
-        report('mathematical code block needs display LaTeX');
-    }
+  function visit(token) {
+    const { type, text } = token;
+    if (type === 'paragraph') limit(text, 60, 'paragraph');
+    if (type === 'list') for (const item of token.items) limit(item.text, 30, 'bullet');
+    if (type === 'table') for (const cell of token.rows.flat()) limit(cell.text, 60, 'table cell');
+    if (type === 'blockquote') token.tokens.forEach(visit);
+    if (type === 'code' && /[=∇∈]/.test(text) && (!token.lang || token.lang === 'text'))
+      report('mathematical code block needs display LaTeX');
   }
-  visit(content === body ? tokens : markdown.lexer(content));
+  (tokens ?? markdown.lexer(content)).forEach(visit);
   if (/\x60[^\x60\n]*(?:\s=\s|∈|∇)[^\x60\n]*\x60/.test(content)) report('inline formula needs display LaTeX');
 }
 function references(source, tokens) {
   const refs = markdown.walkTokens(tokens, ({ type, href, text }) => type === 'link' || type === 'image'
     ? [{ href, image: type === 'image', alt: text }] : []);
-  for (const [tag] of source.matchAll(/<(?:a|img|source|video)\b[^>]*>/g))
-    for (const [, href] of tag.matchAll(/\s(?:href|src|poster)=["']([^"']+)["']/g))
+  for (const [tag] of source.matchAll(/<(?:a|img|source|video)\b[^>]*?\b(?:href|src|poster)=["'][^"']+["'][^>]*>/g))
+    for (const [, href] of tag.matchAll(/\b(?:href|src|poster)=["']([^"']+)["']/g))
       refs.push({ href, image: tag.startsWith('<img'), alt: /\balt=["']([^"']*)/.exec(tag)?.[1] });
   return refs;
-}
-function anchors(headings) {
-  const groups = Map.groupBy(headings, token => slug(token.text));
-  return new Set([...groups].flatMap(([id, group]) => group.map((_, index) => index ? id + '-' + index : id)));
 }
 function splitPage(source) {
   const header = /^(---\r?\n)([\s\S]*?)^(---(?:\r?\n|$))/m.exec(source);
@@ -232,32 +238,32 @@ function splitPage(source) {
   const [full, open, meta, close] = header;
   return { open, meta, close, body: source.slice(full.length) };
 }
-function resolve(files, dirs, target, depth = 0) {
-  target = target.replace(/\/$/, '');
-  if (depth >= 40 || (target !== '.' && !relative(target))) return;
-  for (let part = target; part !== '.'; part = path.posix.dirname(part)) {
-    const link = files.get(part)?.link;
+function resolve(files, dirs, target) {
+  let at = '.', hops = 0;
+  const parts = target.split('/').reverse();
+  while (parts.length) {
+    const part = parts.pop();
+    if (!dirs.has(at)) return;
+    if (!part || part === '.') continue;
+    at = path.posix.join(at, part);
+    if (at === '..') return;
+    const link = files.get(at)?.link;
     if (link === undefined) continue;
-    if (!link || path.posix.isAbsolute(link)) return;
-    return resolve(files, dirs, path.posix.join(path.posix.dirname(part), link, target.slice(part.length)), depth + 1);
+    if (!link || link.includes('\uFFFD') || link.startsWith('/') || ++hops > 40) return;
+    at = path.posix.dirname(at);
+    parts.push(...link.split('/').reverse());
   }
-  if (files.has(target) || dirs.has(target)) return target;
+  if (files.get(at)?.bytes || dirs.has(at)) return at;
 }
 function docLinks(files, dirs, file, refs, readPage, add) {
   for (const { href, image, alt } of refs) {
     if (image && !alt?.trim()) add('image lacks description');
     if (/^(?:https?:|mailto:)/.test(href)) continue;
     try {
-      const [location, fragment] = href.split('#');
-      const decoded = decodeURIComponent(location.split('?')[0]);
-      const local = !/[\\\0]/.test(decoded);
-      const anchor = local && fragment ? decodeURIComponent(fragment) : '';
-      const target = !decoded ? file : decoded.startsWith('/')
-        ? path.posix.normalize(decoded).slice(1) || '.'
-        : path.posix.join(path.posix.dirname(file), decoded);
-      const real = local && resolve(files, dirs, target);
+      const { target, hash } = localTarget(file, href);
+      const real = !/[\x00-\x1f\\]/.test(target) && resolve(files, dirs, target);
       if (!real) add('missing local target ' + href);
-      else if (anchor && target.endsWith('.md') && !readPage(real).anchors.has(anchor))
+      else if (hash && markdownPage(target) && !readPage(real).anchors.has(hash))
         add('missing fragment ' + href);
     } catch {
       add('invalid local link ' + href);
@@ -287,33 +293,30 @@ function freshness(files, file, meta) {
   }
   return { line: 'hull_hash: ' + hash.digest('hex'), rows, index: hashes[0] ?? rows.length };
 }
-function maintained(files, map) {
-  const claims = new Set(Object.values(map.components).map(component => component.page));
-  const pages = new Set(files.entries().filter(([file, { bytes }]) =>
-    bytes && file.endsWith('.md') && (claims.has(file) || matches(map.docs, file))).map(([file]) => file));
-  return { pages, claims };
-}
-function documentation(files, map, entries, add) {
-  const { pages, claims } = maintained(files, map);
-  for (const [name, { page }] of entries) if (!pages.has(page)) add('missing_page', name, page, [name]);
+function documentation(files, entries, ownersOf, add) {
+  const claims = new Set(entries.map(([, component]) => component.page));
+  for (const [name, { page }] of entries) if (!files.get(page)?.bytes) add('missing_page', name, page, [name]);
   const cache = new Map(), dirs = new Set(['.']);
   for (const file of files.keys()) for (let dir = path.posix.dirname(file); !dirs.has(dir); dir = path.posix.dirname(dir))
     dirs.add(dir);
   function readPage(file) {
-    const cached = cache.get(file);
-    if (cached) return cached;
-    const { meta, body } = splitPage(files.get(file)?.bytes?.toString('utf8') ?? '');
-    const tokens = markdown.lexer(body), headings = tokens.filter(token => token.type === 'heading');
-    return cache.set(file, { meta, body, tokens, headings, anchors: anchors(headings) }).get(file);
+    if (cache.has(file)) return cache.get(file);
+    const { meta, body } = splitPage(text(files, file)), tokens = markdown.lexer(body);
+    const headings = tokens.filter(token => token.type === 'heading');
+    const groups = Map.groupBy(headings, token => slug(token.text));
+    const anchors = new Set([...groups].flatMap(([id, group]) => group.map((_, i) => i ? id + '-' + i : id)));
+    return cache.set(file, { meta, body, tokens, headings, anchors, refs: references(body, tokens) }).get(file);
   }
-  for (const file of pages) {
-    if (!claims.has(file)) add('orphan_page', file);
-    const { meta, body, tokens, headings } = readPage(file);
-    prose(body, tokens, detail => add('prose', file, detail));
+  for (const file of union(dirs, files).values().filter(markdownPage)) {
+    if (!files.get(file)?.bytes) { add('link', file, 'expected regular Markdown source'); continue; }
+    if (!claims.has(file) && !ownersOf(file).length) add('orphan_page', file);
+    const { meta, body, tokens, headings, refs } = readPage(file);
+    const content = body.replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '');
+    prose(content, content === body ? tokens : null, detail => add('prose', file, detail));
     if (headings.filter(h => h.depth === 1).length !== 1) add('prose', file, 'expected one H1');
     for (let i = 1; i < headings.length; i++) if (headings[i].depth > headings[i - 1].depth + 1)
       add('prose', file, 'skipped heading level: ' + headings[i].text);
-    docLinks(files, dirs, file, references(body, tokens), readPage, detail => add('link', file, detail));
+    docLinks(files, dirs, file, refs, readPage, detail => add('link', file, detail));
     try {
       const stamp = freshness(files, file, meta);
       if (stamp && stamp.rows[stamp.index]?.trimEnd() !== stamp.line)
@@ -321,58 +324,30 @@ function documentation(files, map, entries, add) {
     } catch (error) { add('stale_page', file, error.message); }
   }
 }
-function checkLoosening(before, after, notes, record, fail) {
+function checkLoosening(before, after, fail) {
   const prior = Object.values(before.components), priorPaths = prior.flatMap(component => component.paths);
-  const budget = components => components.reduce((total, component) => total + component.budget, 0);
   function checkCoverage(globs, baseline, message) {
     for (const glob of globs) if (addsCoverage(baseline, glob)) fail(message + glob);
   }
-  if (budget(Object.values(after.components)) > budget(prior)) fail('total budget grows');
-  checkCoverage(before.docs, after.docs, 'drops docs pattern ');
   for (const [name, component] of Object.entries(after.components)) {
     const previous = before.components[name];
     if (previous) {
-      if (component.budget > previous.budget) fail(name + ' budget ' + previous.budget + ' -> ' + component.budget);
+      if (component.productionbudget !== undefined) checkCoverage(previous.production, component.production, name + ' drops production path ');
       checkCoverage(component.production, previous.production, name + ' adds production path ');
       checkCoverage(previous.tests, component.tests, name + ' drops test path ');
-    } else if (notes.has(name)) record('Hull-New: ' + name + ' ' + notes.get(name));
-    else fail('new component ' + name + ' needs Hull-New');
+    }
+    for (const file of component.nonhandwritten ?? []) if (!previous?.nonhandwritten?.has(file))
+      fail(name + ' adds nonhandwritten path ' + file);
     checkCoverage(component.paths, previous?.paths ?? priorPaths, name + ' adds path ');
   }
 }
-function commit(root, ref) {
-  try {
-    return git(root, 'rev-parse', '--verify', '--quiet', '--end-of-options', (ref ?? 'HEAD') + '^{commit}').trim();
-  } catch (error) {
-    if (!ref && error.status === 1) return null;
-    throw error;
-  }
-}
-// Read raw blobs so checkout filters and export attributes cannot change the measurement.
-function readBlobs(root, files, blobs) {
-  if (!blobs.length) return files;
-  const body = gitRead(root, ['cat-file', '--batch'], null, blobs.map(([, oid]) => oid).join('\n') + '\n');
-  let start = 0;
-  for (const [mode, oid, file] of blobs) {
-    const end = body.indexOf(10, start);
-    const size = Number(body.toString('ascii', start, end).split(' ')[2]);
-    if (!count(size) || size >= body.length - end) throw new Error('unreadable Git blob ' + oid);
-    const bytes = body.subarray(end + 1, end + 1 + size);
-    files.set(file, blob(mode, bytes));
-    start = end + size + 2;
-  }
-  return files;
-}
 function moves(before, after) {
-  const byContent = files => Map.groupBy(files, ([, entry]) => contentId(entry));
-  const old = byContent(before), moved = new Map();
-  for (const [hash, candidates] of byContent(after)) {
-    const prior = old.get(hash);
-    if (prior?.length !== 1 || candidates.length !== 1) continue;
-    const [[previous]] = prior, [[file]] = candidates;
-    if (!after.has(previous) && !before.has(file)) moved.set(file, previous);
+  function* uniqueChanges(files, other) {
+    for (const [id, paths] of Map.groupBy(files.keys(), file => contentId(files.get(file))))
+      if (paths.length === 1 && !other.has(paths[0])) yield [id, paths[0]];
   }
-  return moved;
+  const old = new Map(uniqueChanges(before, after));
+  return new Map(uniqueChanges(after, before).filter(([id]) => old.has(id)).map(([id, file]) => [file, old.get(id)]));
 }
 function measure(files, map, facts, moved = new Map(), record) {
   const entries = Object.keys(map.components).sort().map(name => [name, map.components[name]]);
@@ -391,7 +366,7 @@ function measure(files, map, facts, moved = new Map(), record) {
   };
   boundaries(entries, map.components, report);
   const components = structure(files, map.components, entries, ownersOf, report('structure'));
-  documentation(files, map, entries, report('docs'));
+  documentation(files, entries, ownersOf, report('docs'));
   Object.assign(facts, { totals, findings });
   return components;
 }
@@ -407,10 +382,9 @@ function atomicWrite(file, content) {
     fs.rmSync(temp, { force: true });
   }
 }
-function stampPages(root, files, map, requested) {
-  const { pages } = maintained(files, map);
+function stampPages(root, files, requested) {
   requested.map(file => {
-    if (!pages.has(file)) throw new Error('expected a maintained Markdown page: ' + file);
+    if (!markdownPage(file) || !files.get(file)?.bytes) throw new Error('expected a maintained Markdown page: ' + file);
     const { open, meta, close, body } = splitPage(text(files, file));
     const stamp = freshness(files, file, meta);
     if (!stamp) throw new Error('no hull_files list in ' + file);
@@ -433,28 +407,28 @@ function main(verb, tail, receipt) {
   assert(['check', 'init', 'stamp'].includes(verb) && (verb === 'stamp') === Boolean(pages.length) &&
     (!alternate || verb === 'init') && (!ref || verb === 'check'),
     'usage: hull.mjs check [--base REF] | init [--state DIR] | stamp PAGE... (each accepts --root DIR)');
-  const repo = fs.realpathSync(git(path.resolve(options.get('--root') ?? '.'), 'rev-parse', '--show-toplevel').trim());
+  const repo = fs.realpathSync(git(path.resolve(options.get('--root') ?? '.'), ['rev-parse', '--show-toplevel']).trim());
   if (receipt) receipt.checker = digestOf({ bytes: fs.readFileSync(new URL(import.meta.url)) });
-  const head = receipt && commit(repo), target = ref ? commit(repo, ref) : head;
-  const base = target ? (receipt.base.tree = git(repo, 'rev-parse', target + '^{tree}').trim()) : null;
-  const tree = ref && (receipt.candidate.tree = git(repo, 'merge-tree', '--write-tree', target, head).trim());
+  const head = receipt && (git(repo, ['rev-parse', '--revs-only', 'HEAD^{commit}']).trim() || null);
+  const target = ref ? git(repo, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}']).trim() : head;
+  const base = target ? (receipt.base.tree = git(repo, ['rev-parse', target + '^{tree}']).trim()) : null;
+  const tree = ref && (receipt.candidate.tree = git(repo, ['merge-tree', '--write-tree', target, head]).trim());
   const state = path.resolve(alternate ?? path.join(repo, '.hull')), stateMap = path.join(state, 'map.toml');
   if (!tree && !alternate && fs.realpathSync(state) !== state) throw new Error('.hull must be a project directory');
   const files = inventory(repo, tree, Boolean(receipt)), before = base && inventory(repo, base, true);
   const candidate = receipt?.candidate ?? {};
-  const changed = (file, identify) => identify(before.get(file)) !== identify(files.get(file));
   if (receipt) {
-    if (before) receipt.paths = [...union(before, files)].filter(file => changed(file, fileId)).sort();
+    if (before) receipt.paths = [...union(before, files)].filter(file => fileId(before.get(file)) !== fileId(files.get(file))).sort();
     if (receipt.paths?.length === 0) candidate.tree ??= base;
     for (const [snapshot, file] of [[receipt.base, before?.get(mapFile)], [candidate, files.get(mapFile)]])
       if (file?.bytes) snapshot.map = digestOf(file);
   }
   // Init records score findings. A malformed map fails validation before the baseline write.
   if (alternate) regularFile(stateMap, fs.lstatSync(stateMap).isFile());
-  const map = parseMap(alternate ? fs.readFileSync(stateMap, 'utf8') : text(files, mapFile));
-  if (verb === 'stamp') return stampPages(repo, files, map, pages);
+  const map = parseMap(alternate ? fs.readFileSync(stateMap, 'utf8') : text(files, mapFile), files);
+  if (verb === 'stamp') return stampPages(repo, files, pages);
   if (before && !before.has(mapFile) && before.has(scoreFile)) throw new Error('accepted tree lacks ' + mapFile);
-  const priorMap = before?.has(mapFile) && parseMap(text(before, mapFile), map.components);
+  const priorMap = before?.has(mapFile) && parseMap(text(before, mapFile), before, map.components);
   const previous = priorMap && measure(before, priorMap, receipt.base);
   const current = measure(files, map, candidate, previous ? moves(before, files) : undefined, record);
   if (!receipt) {
@@ -470,12 +444,27 @@ function main(verb, tail, receipt) {
     return [name, Object.fromEntries(['total', 'production', 'tests'].map(key => [key, (after[key] ?? 0) - (before[key] ?? 0)]))];
   }));
   const fail = message => { record(message); process.exitCode = 1; };
-  const notes = new Map(git(repo, 'log', '--format=%B', target + '..' + head, '--', mapFile)
-    .matchAll(/^Hull-New: ([a-z][a-z0-9_-]*) (\S.*)$/gm).map(([, name, reason]) => [name, reason]));
+  const policy = component => component?.budget ?? (component ? 'production:' + component.productionbudget : null);
+  const changes = Object.keys(receipt.deltas).map(name => [name, policy(priorMap.components[name]), policy(map.components[name])])
+    .filter(([, old, next]) => old !== next);
+  if (changes.length) {
+    const edge = receipt.budget = { parent: target, candidate: head, tree, checker: receipt.checker, changes };
+    const tag = 'hull-budget/' + target + '/' + head;
+    const note = git(repo, ['tag', '-l', tag, '--format=%(objecttype) %(*objectname) %(contents:subject)']).trim();
+    const [, tagged, signature, body] = /^tag (\S+) (\S+) (.+)$/.exec(note) ?? [];
+    const prefix = JSON.stringify(edge) + ' ', key = process.env.HULL_REVIEW_KEY;
+    if (tree && tagged === head && key && body.startsWith(prefix) && body.slice(prefix.length).trim() &&
+      verify(null, Buffer.from(body), key, Buffer.from(signature, 'base64'))) record('Hull-Budget: ' + tag + ' ' + note);
+    else fail('LOOSENED budget requires signed review');
+  }
+  for (const [name, { production, tests }] of current) {
+    const cap = map.components[name].productionbudget;
+    if (cap !== undefined && (production > cap || tests > production)) fail('LOOSENED production budget contract ' + name);
+  }
   const mapOnly = receipt.base.map !== candidate.map &&
     !receipt.paths.some(file => file !== mapFile && file !== scoreFile &&
-      matches(priorMap.declaredProduction, file) && changed(file, contentId));
-  checkLoosening(priorMap, map, notes, record, message => fail('LOOSENED ' + message));
+      matches(priorMap.declaredProduction, file) && contentId(before.get(file)) !== contentId(files.get(file)));
+  checkLoosening(priorMap, map, message => fail('LOOSENED ' + message));
   for (const [identity, amount] of Object.entries(candidate.findings)) {
     const limit = receipt.base.findings[identity] ?? 0;
     if (amount > limit) fail((limit ? 'INCREASED ' : 'NEW ') + identity + ' ' + limit + ' -> ' + amount);
