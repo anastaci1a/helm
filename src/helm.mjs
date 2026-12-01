@@ -328,6 +328,7 @@ const checkedEvidence = (proof, binding, replyHash) => valid(binding, proof) && 
     text(row[0]) && integer(row[1]) && sha256(row[2])) && Array.isArray(proof.receipts) && proof.receipts.every(sha256);
 function importBook(legacy, owner, registration, judgeAt) {
   requireThat(integer(legacy?.revision) && Array.isArray(legacy.rows) && legacy.rows.every(recordIdentity), 'invalid legacy revision');
+  let held = false;
   const rows = legacy.rows.map(row => {
     const binding = registration.binding(row), { task, approver } = binding ?? {};
     requireThat(same([binding?.project, binding?.lead], owner) && registration.tasks.has(task) &&
@@ -341,25 +342,26 @@ function importBook(legacy, owner, registration, judgeAt) {
         [grant[0], grant[3], grant[4]].every(text) && action.digest === digest(action.input), 'unverified legacy grant');
       return { ...action, grant: grant ?? null };
     });
-    const judgments = row.judgments?.map(entry => {
+    const pins = new Map(), judgments = row.judgments?.map(entry => {
       const { proof, reply, digest: replyHash } = entry, grant = binding.judgment?.(entry);
       const [project, lead] = owner, { config, turn, reply: replyId } = proof ?? {};
       requireThat(row.kind === 'task' && text(row.owner) && text(grant) && (entry.grant === undefined || entry.grant === grant) &&
         [turn, replyId].every(text) && same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
         typeof reply === 'string' && digest(reply) === replyHash &&
         checkedEvidence(proof, { project, lead, task, issuer: row.owner, ...judgeAt(config) }, replyHash), 'unverified legacy judgment');
+      held ||= (pins.get(turn) ?? config) !== config;
+      pins.set(turn, config);
       return { ...entry, grant };
     });
     return { ...row, ...(row.kind !== 'task' && { parent: task }), ...(approver && row.kind === 'decision' && { approver }),
       ...(actions && { actions }), ...(judgments && { judgments }) };
   });
-  return validateBook({ owner, revision: legacy.revision, rows }, owner, registration.tasks);
+  return { book: validateBook({ owner, revision: legacy.revision, rows }, owner, registration.tasks), held };
 }
 const roles = new Map(Object.entries({
   lead: 'read write check expire act release', worker: 'read write act', reviewer: 'write',
   hook: 'expire stop', scheduler: 'check expire', replay: 'act', operator: 'hold release',
 }).map(([role, verbs]) => [role, verbs.split(' ')]));
-// Protected offline registration and native authentication are host dependencies.
 export function helm(host, credential) {
   const { root, identity, lock } = structuredClone({ root: host.root, identity: host.identity, lock: host.lock });
   const lockPath = join(root, 'helm.lock');
@@ -409,15 +411,15 @@ export function helm(host, credential) {
         await live();
         replace(path, next, host.cut ?? (() => {}));
       };
-      let book;
-      try { book = read(path); } catch (error) {
+      let book, importHeld = false;
+      try { book = validateBook(read(path), owner, registration.tasks); } catch (error) {
         if (error.code !== 'ENOENT' || !registration.offlineImport) throw error;
-        requireThat(actor.role === 'lead' && verb === 'read');
-        book = importBook(await registration.offlineImport(), owner, registration, judgeAt);
-        await publish(book);
+        requireThat((actor.role === 'lead' && verb === 'read') || (verb === 'stop' && actor.enrollment === 'shadow'));
+        ({ book, held: importHeld } = importBook(await registration.offlineImport(), owner, registration, judgeAt));
+        requireThat(importHeld === (verb === 'stop'), importHeld ? 'legacy book held: judge binding changed' : undefined);
+        if (!importHeld) await publish(book);
       }
-      validateBook(book, owner, registration.tasks);
-      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd, rosterAt, judgeAt });
+      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd, rosterAt, judgeAt, importHeld });
     });
   };
   return {
@@ -449,14 +451,14 @@ export function helm(host, credential) {
         return save([{ ...row, state: 'expired', resolution: row.default }]);
     }),
     stop: (id, replyId, reply) => edit('stop', [id, replyId, reply], async ([id, replyId, reply], { rows, save, stageOnce }, actor, live,
-        { registration, rosterAt, judgeAt }) => {
+        { registration, rosterAt, judgeAt, importHeld }) => {
       const task = rows.get(id), { grant, protocol } = actor, replyHash = typeof reply === 'string' && digest(reply);
       requireThat(id === actor.task && task && text(replyId) && replyHash && text(actor.turn) &&
         protocol === 'v1' && protocol === registration.tasks.get(id).protocol && same(actor.reply, [replyId, replyHash]), 'unbound shadow reply');
-      const shadow = actor.enrollment === 'shadow', turnKey = [...scopeOf(actor), 'judge', actor.turn];
+      const shadow = actor.enrollment === 'shadow', turnKey = [...scopeOf(actor), 'judge', actor.turn], key = [...turnKey, replyId];
       const turnEntries = task.judgments?.filter(item => same(item.key.slice(0, 5), turnKey)) ?? [];
       requireThat(shadow || actor.enrollment === 'legacy' && actor.cut === undefined && !turnEntries.length, 'unbound shadow reply');
-      let key, proof;
+      let proof;
       if (shadow) {
         requireThat(sha256(actor.roster) && actor.roster === rosterAt(actor.cut), 'unbound bootstrap');
         const judge = judgeAt(actor.cut), binding = { project: actor.project, lead: actor.lead, task: id, turn: actor.turn, reply: replyId,
@@ -465,19 +467,17 @@ export function helm(host, credential) {
         proof = structuredClone(await host.checkedReply?.(structuredClone(actor)));
         await live();
         requireThat(checkedEvidence(proof, binding, replyHash), 'unbound shadow reply');
-        key = [...turnKey, replyId];
-        requireThat(turnEntries.every(item => valid(judge, item.proof) && item.proof.config === actor.cut), 'judge binding changed');
         const previous = turnEntries.find(item => same(item.key, key));
+        requireThat(importHeld ? previous : turnEntries.every(item => valid(judge, item.proof) && item.proof.config === actor.cut), 'judge binding changed');
         if (previous) {
           requireThat(previous.grant === grant);
           requireThat(previous.digest === replyHash, 'reply changed');
           requireThat(same(previous.proof, proof), 'evidence changed');
-          return { ...previous.result, hold: previous.result.hold, correction: null };
+          return { ...previous.result, hold: importHeld ? previous.result.hold || 'HOLD' : previous.result.hold, correction: null };
         }
       }
       let hold = task.hold;
-      const resolved = new Set();
-      const entries = [];
+      const resolved = new Set(), entries = [];
       for (const { 0: sentence, index } of reply.matchAll(/[^;\r\n]+?(?:[.!?](?=["'”’\x60)\]]*(?:\s|$))|(?=[;\r\n]|$))/g)) {
         const refs = sentence.match(reference) ?? [];
         const held = operatorHold.test(sentence);

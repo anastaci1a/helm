@@ -255,39 +255,32 @@ function fixture(initial = [task]) {
     return { manifest, cut, file };
   };
   const bookPath = actor => root + '/book-' + hash(ownerKey(actor)) + '.json';
-  const register = (actor, rows) => {
-    const key = ownerKey(actor), cwd = actor.cwd ?? repo;
-    const tasks = new Map(rows.filter(row => row.kind === 'task').map(row => [row.id, { worker: row.owner, protocol: 'v1' }]));
-    tasks.set(actor.task, { worker: actor.worker, protocol: 'v1' });
-    owners.set(key, { cwd, aliases: new Map([[cwd, identity(cwd)]]), tasks, roster, cut: archive().cut });
-    return bookPath(actor);
-  };
-  const path = register(lead, initial), bytes = () => readFileSync(path, 'utf8'), read = () => JSON.parse(bytes());
+  const path = bookPath(lead), bytes = () => readFileSync(path, 'utf8'), read = () => JSON.parse(bytes());
   const bind = (patch = {}, opener = host) => {
     const token = Symbol();
     leases.set(token, { ...lead, ...patch });
     return { ...helm(opener, token), revoke: () => leases.delete(token) };
   };
-  const enroll = (rows = initial, revision = 1, actor = lead, binding = row =>
-    ({ ...actor, task: row.parent ?? (row.kind === 'task' ? row.id : actor.task), approver: actor.subject })) => {
-    const key = ownerKey(actor);
-    register(actor, rows);
+  const reopen = (key, patch) => ({ ...host, owners: new Map(owners).set(key, { ...owners.get(key), ...patch }) });
+  const offline = (rows = initial, revision = 1, actor = lead, binding = row =>
+    ({ ...actor, task: row.parent ?? (row.kind === 'task' ? row.id : actor.task), approver: actor.subject }), patch) => {
+    const key = ownerKey(actor), cwd = actor.cwd ?? repo;
+    const tasks = new Map(rows.filter(row => row.kind === 'task').map(row => [row.id, { worker: row.owner, protocol: 'v1' }]));
+    tasks.set(actor.task, { worker: actor.worker, protocol: 'v1' });
+    owners.set(key, { cwd, aliases: new Map([[cwd, identity(cwd)]]), tasks, roster, cut: archive().cut });
     const offlineImport = () => ({ revision, rows: rows.map(row => row.revision === undefined ? { ...row, revision } : row) });
-    const offline = { ...host, owners: new Map(owners).set(key, { ...owners.get(key), offlineImport, binding }) };
-    return bind(actor, offline).read(actor.task);
+    return reopen(key, { offlineImport, binding, ...patch });
   };
+  const enroll = (rows, revision, actor = lead, binding) => bind(actor, offline(rows, revision, actor, binding)).read(actor.task);
   const write = (expected, row, patch) => bind({ approval: sha([expected, row]), ...patch }).write(expected, row);
   const act = (input = { kind: 'work' }, action = 'action', patch, opener) => bind({ action, operation: input.kind,
     turn: 'turn', grant: action, ...patch }, opener).act(patch?.task ?? lead.task, action, input);
   const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: lead.worker, protocol: 'v1',
     enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(lead.task, reply, body);
-  const check = (input, request, patch) => {
-    host.observe = () => input;
-    const key = ownerKey({ ...lead, ...patch }), registration = owners.get(key);
-    const next = new Map(owners).set(key, { ...registration, cut: archive(input.policy).cut });
-    return bind({ observation: sha(request ?? null), ...patch }, { ...host, owners: next }).check(patch?.task ?? lead.task, request);
-  };
-  return { host, archive, enroll, read, bytes, path, bookPath, bind, write, act, stop, check };
+  const check = (input, request, patch = {}) => bind({ observation: sha(request ?? null), ...patch }, {
+    ...reopen(ownerKey({ ...lead, ...patch }), { cut: archive(input.policy).cut }), observe: () => input,
+  }).check(patch.task ?? lead.task, request);
+  return { host, archive, enroll, offline, reopen, read, bytes, path, bookPath, bind, write, act, stop, check };
 }
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   const f = fixture([Object.hasOwn(traces, name) ? shadowTask : task]);
@@ -307,16 +300,14 @@ for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 },
   await prove({ f, act: f.act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, t });
 });
 const otherTask = { ...shadowTask, id: 'task:other' };
-test('O02 strict writer refuses a foreign-parent public approval at revision 1', async () => {
+test('O02 strict writer refuses a foreign-parent public approval at revision 1', async t => {
   const f = fixture([shadowTask, otherTask]);
   await f.enroll();
-  const before = f.bytes();
-  let effects = 0;
-  f.host.beforeWrite = () => effects++;
+  const before = f.bytes(), publish = f.host.beforeWrite = t.mock.fn();
   await rejects(f.write(1, { ...approval, parent: 'task:other' }), /scope unavailable/);
-  deepEqual([f.read().revision, f.bytes(), effects], [1, before, 0]);
+  deepEqual([f.read().revision, f.bytes(), publish.mock.callCount()], [1, before, 0]);
 });
-test('same-task approval required to admit', async () => {
+test('same-task approval required to admit', async t => {
   const foreign = { ...approval, parent: otherTask.id };
   const original = fixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
   await original.enroll();
@@ -327,10 +318,9 @@ test('same-task approval required to admit', async () => {
   const b = f.bind({ task: otherTask.id }), signed = { ...foreign, revision: 2, approver: lead.subject };
   deepEqual(await b.read(approval.id), signed);
   equal(await f.bind().read(approval.id), undefined);
-  let effects = 0;
-  f.host.native = () => { effects++; };
+  const native = f.host.native = t.mock.fn();
   const result = await f.check(observe(100), request());
-  deepEqual([result.reason, result.owned, effects], ['scope', {}, 0]);
+  deepEqual([result.reason, result.owned, native.mock.callCount()], ['scope', {}, 0]);
   deepEqual(await b.read(approval.id), signed);
 });
 test('legacy import refuses an orphan and uncertified evidence before publication', async () => {
@@ -467,8 +457,8 @@ async function recovery(t, f, run, { old, next, result, replay = result }) {
     deepEqual([read(), commits], [next, Number(!survives)]);
   }
 }
-function checkedStop(f, row) {
-  const { cut, manifest, file } = f.archive(), reply = 'reply', body = 'HOLD until review.';
+function checkedStop(f, row, reply = 'reply', judge) {
+  const { cut, manifest, file } = f.archive(undefined, judge), body = 'HOLD until review.';
   const evidence = { project: lead.project, lead: lead.lead, task: task.id, reply, issuer: lead.worker,
     config: cut, ...manifest.judge, turn: 'first', digest: sha(body),
     records: [[task.id, row.revision, sha(row)]], receipts: ['a', 'b', 'c'].map(sha) };
@@ -476,27 +466,37 @@ function checkedStop(f, row) {
     { enrollment: 'shadow', grant: evidence.turn, turn: evidence.turn, cut, roster, ...patch }, opener);
   return { cut, manifest, file, reply, body, evidence, stop };
 }
-test('exact parent Stop and charges survive interrupted owner import', async t => {
-  const f = fixture([shadowTask]);
+for (const mixed of [false, true]) test(mixed ? 'mixed archived configurations hold the exact parent book and both Stop retries' :
+  'exact parent Stop and charges survive interrupted owner import', async t => {
   const shadow = { at: 100, cursor: 0, completed: 0, owned: { legacy: { account, after: 0, at: 99, remaining: 100 } } };
-  let legacy = { revision: 1, rows: [{ ...shadowTask, shadow, revision: 1 }] };
-  const { reply, body, evidence: proof, stop } = checkedStop(f, legacy.rows[0]), grant = proof.turn;
-  const parent = git('show', '2e2ca964a112cf3681ce4837af85576ed3b94627:src/helm.mjs');
-  const { helm: previous } = await import('data:text/javascript;base64,' + Buffer.from(parent).toString('base64'));
-  const prior = previous({ read: () => legacy, write: (_, book) => { legacy = book; } }, f.path + '.parent', { checkedReply: () => proof });
-  deepEqual([await prior.stop(task.id, reply, body), await prior.stop(task.id, reply, body)], [resultHold, cached]);
+  let legacy = { revision: 1, rows: [{ ...shadowTask, shadow, revision: 1 }] }, delivery;
+  const f = fixture(), replies = mixed ? ['first', 'second'].map(reply =>
+    checkedStop(f, legacy.rows[0], reply, { model: sha(reply), policy: sha('rules') })) : [checkedStop(f, legacy.rows[0])];
+  const [{ body, stop, evidence: { turn: grant } }] = replies;
+  const { helm: previous } = await import('data:text/javascript,' + encodeURIComponent(git('show', '2e2ca964a112cf3681ce4837af85576ed3b94627:src/helm.mjs')));
+  const prior = previous({ read: () => legacy, write: (_, book) => { legacy = book; } }, f.path + '.parent', { checkedReply: () => delivery.evidence });
+  for (const expected of [resultHold, cached]) for (delivery of replies)
+    deepEqual(await prior.stop(task.id, delivery.reply, body), expected);
   const [row, capture] = legacy.rows, [judgment] = row.judgments;
-  deepEqual([legacy.revision, judgment.grant], [2, undefined]);
-  const enroll = certified => f.enroll(legacy.rows, legacy.revision, lead, record => ({ ...lead, task: record.parent ?? record.id,
-    judgment: entry => certified && sha(entry) === sha(judgment) ? grant : undefined }));
-  const imported = { ...row, judgments: [{ ...judgment, grant }] }, next = { owner: [lead.project, lead.lead], revision: 2, rows: [imported, capture] };
-  f.host.checkedReply = () => proof;
-  await recovery(t, f, () => enroll(true), { next: JSON.stringify(next), result: imported });
-  deepEqual([await f.bind().read(task.id), await stop(), await stop()], [imported, cached, cached]);
-  await rejects(stop(body, { grant: 'rebound' }), /scope unavailable/);
-  equal(f.bytes(), JSON.stringify(next));
-  rmSync(f.path);
-  await rejects(enroll(false), /unverified legacy judgment/);
+  deepEqual([legacy.revision, ...row.judgments.map(entry => entry.grant)], [1 + replies.length, ...replies.map(() => undefined)]);
+  const offline = (certified, patch) => f.offline(legacy.rows, legacy.revision, lead, record => ({ ...lead, task: record.parent ?? record.id,
+    judgment: entry => certified && row.judgments.some(item => sha(entry) === sha(item)) ? grant : undefined }), patch);
+  const enroll = certified => f.bind(lead, offline(certified)).read(task.id);
+  f.host.checkedReply = actor => replies.find(entry => entry.reply === actor.reply[0])?.evidence;
+  if (mixed) {
+    const source = offline(true, { history: new Map(replies.map(entry => [entry.cut, roster])) });
+    await rejects(f.bind(lead, source).read(task.id), /legacy book held/);
+    for (const entry of replies) deepEqual(await entry.stop(body, {}, source), cached);
+    await rejects(stop(body, { grant: 'rebound' }, source), /scope unavailable/);
+  } else {
+    const imported = { ...row, judgments: [{ ...judgment, grant }] }, next = { owner: [lead.project, lead.lead], revision: 2, rows: [imported, capture] };
+    await recovery(t, f, () => enroll(true), { next: JSON.stringify(next), result: imported });
+    deepEqual([await f.bind().read(task.id), await stop(), await stop()], [imported, cached, cached]);
+    await rejects(stop(body, { grant: 'rebound' }), /scope unavailable/);
+    equal(f.bytes(), JSON.stringify(next));
+    rmSync(f.path);
+    await rejects(enroll(false), /unverified legacy judgment/);
+  }
   throws(f.read, { code: 'ENOENT' });
 });
 test('shadow Stop commits checked capture and intent once', async t => {
@@ -519,6 +519,7 @@ test('shadow Stop commits checked capture and intent once', async t => {
   f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
   t.mock.method(fs, 'fsyncSync', () => { throw Error('observer sync failed'); }, { times: 1 });
   syncBuiltinESMExports();
+  syncBuiltinESMExports();
   try { await rejects(stop(), /observer sync failed/); }
   finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
   await rejects(stop('Changed'), /reply changed/);
@@ -536,8 +537,7 @@ test('shadow Stop commits checked capture and intent once', async t => {
   put(file, manifest);
   const replacement = f.archive(manifest.policy, { ...manifest.judge, model: sha('new model') });
   await rejects(stop(body, { cut: replacement.cut }), /unbound bootstrap/);
-  const owner = ownerKey(lead), reopened = { ...f.host, owners: new Map(f.host.owners) };
-  reopened.owners.set(owner, { ...reopened.owners.get(owner), cut: replacement.cut, history: new Map([[cut, roster]]) });
+  const reopened = f.reopen(ownerKey(lead), { cut: replacement.cut, history: new Map([[cut, roster]]) });
   deepEqual([await stop(body, {}, reopened), commits, f.bytes()], [cached, 0, next]);
   Object.assign(evidence, replacement.manifest.judge, { config: replacement.cut });
   await rejects(stop(body, { cut: replacement.cut }, reopened), /judge binding changed/);

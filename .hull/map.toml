@@ -9,7 +9,7 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 1134 # Bind callers and preserve checked Stop through enrollment and recovery.
+budget = 1134 # Bind callers, pin turn archives and recover checked Stop.
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"
