@@ -1,7 +1,7 @@
 import { deepEqual, equal, rejects } from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -148,7 +148,8 @@ git('checkout', '-q', '--detach', 'b892ea15614ef7019addad91f2cc4e05fd419264');
 const [previous, result] = git('rev-parse', 'HEAD^', 'HEAD').split('\n');
 const moved = git('commit-tree', previous + '^{tree}', '-p', previous, '-m', 'target moved');
 const refreshed = git('commit-tree', 'HEAD^{tree}', '-p', moved, '-p', result, '-m', 'rebuilt merge');
-const hull = JSON.parse(shell(process.execPath, ['.hull/hull.mjs', 'check', '--base', previous]));
+const checker = import.meta.dirname + '/../.hull/hull.mjs';
+const hull = JSON.parse(shell(process.execPath, [checker, 'check', '--base', previous]));
 const artifact = 'a'.repeat(64);
 const landing = { ...task.declaration, ref: 'refs/heads/main', sha: result, checker: hull.checker,
   paths: [...hull.paths, '.hull/score.json'], components: ['helm'], positive: hull.deltas, checks: ['unit'] };
@@ -237,6 +238,52 @@ for (const [name, trace] of Object.entries({
     deepEqual([read().rows[0].state, native.runs, Object.keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
+test('vendored Hull matches the pinned upstream bytes', () => equal(createHash('sha256')
+  .update(readFileSync(checker)).digest('hex'), '7351b57b9d4aebcc43e45dc16f0c0a9e012a51fa16c94b3a48dc2bc060402449'));
+cases['shadow Stop commits checked capture and intent once'] = async ({ api, candidates, read, store }) => {
+  const reply = 'HOLD until review.', replyId = 'reply';
+  const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const evidence = { project: 'project', lead: 'lead', task: task.id, reply: replyId,
+    model: 'm1', policy: 'p1', config: 'c1',
+    records: [[task.id, 1, digest(read().rows[0])]], receipts: ['a', 'b', 'c'].map(digest) };
+  let turn = 'first', checkedText = reply, writes = 0;
+  const shadow = { checkedReply: (id, localReply) => {
+    deepEqual([id, localReply], [task.id, replyId]);
+    return { ...evidence, turn, digest: digest(checkedText) };
+  } };
+  const stop = (text = reply) => api(store, shadow).stop(task.id, replyId, text);
+  const initial = read();
+  await rejects(api(store, {}).stop(task.id, replyId, reply), /unbound shadow reply/);
+  deepEqual(read(), initial);
+  store.afterWrite = () => { throw Error('failed save'); };
+  await rejects(stop(), /failed save/);
+  deepEqual(read(), initial);
+  store.afterWrite = () => { writes++; };
+  const result = { resolved: [], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' };
+  deepEqual(await stop(), result);
+  const committed = read(), [held, capture] = committed.rows;
+  const key = turn => ['project', 'lead', task.id, 'judge', turn, replyId];
+  const intent = { key: key(turn), digest: digest(reply), proof: { ...evidence, turn, digest: digest(reply) },
+    reply, result };
+  deepEqual(held, { ...initial.rows[0], revision: 2, hold: 'HOLD', judgments: [intent] });
+  deepEqual([committed.revision, capture.revision, capture.kind, capture.state, capture.index, capture.span],
+    [2, 2, 'incident', 'unresolved', 0, reply]);
+  deepEqual(await stop(), { ...result, correction: null });
+  checkedText = 'Changed';
+  await rejects(stop(checkedText), /reply changed/);
+  checkedText = reply;
+  for (const [index, original] of evidence.receipts.entries()) {
+    evidence.receipts[index] = digest('rebound');
+    await rejects(stop(), /evidence changed/);
+    evidence.receipts[index] = original;
+  }
+  deepEqual([writes, read()], [1, committed]);
+  turn = 'second';
+  deepEqual(await stop(), result);
+  deepEqual(read().rows[0].judgments.map(item => item.key), [key('first'), key('second')]);
+  deepEqual([writes, read().revision, candidates().length], [2, 3, 2]);
+  deepEqual(read().rows[0].judgments[0], intent);
+};
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   let book = { revision: 1, rows: [{ ...(Object.hasOwn(traces, name) ? shadowTask : task), revision: 1 }] };
   const read = () => structuredClone(book);
@@ -254,7 +301,7 @@ for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 },
     native.runs++;
     return native.effect?.(input);
   };
-  const api = (adapter = store) => helm(adapter, repo + '/' + name + '.lock');
+  const api = (adapter = store, shadow) => helm(adapter, repo + '/' + name + '.lock', shadow);
   const act = (input = { kind: 'work' }, id = 'action') => api().act(task.id, id, input, native);
   await prove({ api, act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, store, t });
 });

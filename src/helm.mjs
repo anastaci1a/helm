@@ -223,7 +223,7 @@ function rowBook(store, { rows: records, revision }) {
     await store.write(expected, { revision: expected + 1, rows: [...rows.values()] });
     return ++revision;
   }
-  function write(expected, row) {
+  function write(expected, { judgments: _judgments, ...row }) {
     const prior = rows.get(row.id);
     if (row.id.length > 120 || row.id.match(reference)?.[0] !== row.id || !row.id.startsWith(row.kind + ':')) throw Error('invalid record identity');
     if (row.kind === 'task' && (!valid(taskShape, row) || (prior && !isDeepStrictEqual(prior.declaration, row.declaration))))
@@ -233,11 +233,13 @@ function rowBook(store, { rows: records, revision }) {
     if (row.kind === 'question' && !valid(questionShape, row)) throw Error('question needs opening time and default');
     if (row.deadline !== undefined && !Number.isFinite(row.deadline)) throw Error('deadline must be a finite timestamp');
     if (row.deadline > row.opened + 1800000 && !row.reason?.trim()) throw Error('extended deadline needs a reason');
-    return save([{ ...row, actions: prior?.actions, shadow: prior?.shadow }], expected);
+    return save([{ ...row, actions: prior?.actions, shadow: prior?.shadow,
+      ...prior?.judgments && { judgments: prior.judgments } }], expected);
   }
   return { rows, stageOnce, save, write };
 }
-export function helm(store, lock) {
+// The host supplies shadow enrollment and the checked evidence for that turn.
+export function helm(store, lock, shadow) {
   const edit = run => locked(lock, async () => run(rowBook(store, await store.read())));
   return {
     write: (expected, row) => edit(book => book.write(expected, row)),
@@ -249,6 +251,21 @@ export function helm(store, lock) {
     }),
     stop: (id, replyId, reply) => edit(async ({ rows, save, stageOnce }) => {
       const task = rows.get(id);
+      const proof = shadow && structuredClone(await shadow.checkedReply?.(id, replyId));
+      let key, digest;
+      if (shadow) {
+        if (task?.kind !== 'task' || typeof reply !== 'string') throw Error('unbound shadow reply');
+        digest = hash(JSON.stringify(reply));
+        if (!proof || proof.task !== id || proof.reply !== replyId || proof.digest !== digest ||
+            ![proof.project, proof.lead, proof.turn, proof.model, proof.policy, proof.config]
+              .every(value => typeof value === 'string' && value) ||
+            !Array.isArray(proof.records) || !Array.isArray(proof.receipts)) throw Error('unbound shadow reply');
+        key = [proof.project, proof.lead, id, 'judge', proof.turn, replyId];
+        const previous = task.judgments?.find(item => isDeepStrictEqual(item.key, key));
+        if (previous && previous.digest !== digest) throw Error('reply changed');
+        if (previous && !isDeepStrictEqual(previous.proof, proof)) throw Error('evidence changed');
+        if (previous) return structuredClone({ ...previous.result, hold: previous.result.hold, correction: null });
+      }
       let hold = task.hold;
       const resolved = new Set();
       const entries = [];
@@ -259,11 +276,13 @@ export function helm(store, lock) {
         const known = refs.filter(ref => rows.has(ref));
         for (const ref of known) resolved.add(ref);
         const state = known.length && known.length === refs.length ? 'resolved' : 'unresolved';
-        if (stageOnce(entries, incident(task, [replyId, index], { state, index, span: reply })) && held) hold ||= 'HOLD';
+        if (stageOnce(entries, incident(task, proof ? [...key, index] : [replyId, index], { state, index, span: reply })) && held) hold ||= 'HOLD';
       }
-      if (hold !== task.hold) entries.push({ ...task, hold });
+      const result = { resolved: [...resolved], hold, correction: entries.some(entry => entry.state === 'unresolved') ? 'Record a disposition for captured candidates.' : null };
+      if (proof) entries.push({ ...task, hold, judgments: [...task.judgments ?? [], { key, digest, proof, reply, result }] });
+      else if (hold !== task.hold) entries.push({ ...task, hold });
       if (entries.length) await save(entries);
-      return { resolved: [...resolved], hold, correction: entries.some(entry => entry.state === 'unresolved') ? 'Record a disposition for captured candidates.' : null };
+      return proof ? structuredClone(result) : result;
     }),
     act(id, actionId, input, native) {
       const snapshot = structuredClone(input);
