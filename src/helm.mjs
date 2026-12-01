@@ -17,27 +17,38 @@ async function locked(path, run) {
 const reference = /\b(task|promise|question|decision|incident):[\w-]+(?:\.[\w-]+)*/g;
 const operatorHold = /(?<![\p{L}\p{M}\p{N}])HOLD(?![\p{L}\p{M}\p{N}])/iu;
 const signal = /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|incident|question|decision|decided|failed)\b|\?/i;
-const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
-const incident = (task, identity, evidence) => ({
-  id: 'incident:' + hash([task.id, ...identity]), kind: 'incident', parent: task.id, owner: task.owner, state: 'unresolved', ...evidence,
-});
-const finite = Number.isFinite;
-const fresh = (at, now, limit) => finite(at) && finite(now) && at <= now && now - at <= limit;
+const ordered = (...values) => values.every((value, i) => Number.isFinite(value) && (i === 0 || values[i - 1] <= value));
+const fresh = (at, now, limit) => ordered(at, now) && now - at <= limit;
+const positive = value => Number.isFinite(value) && value > 0;
 const hasBoundaries = account => typeof account === 'string' && account.startsWith('claude:');
 const exhausted = window => window?.used_percent === 100;
+const may = (task, states) => !task.hold && states.includes(task.state);
+const owns = (id, owner, record) => record?.task === id && record.owner === owner;
+const valid = (shape, value) => Object.entries(shape).every(([key, rule]) =>
+  typeof rule === 'function' ? rule(value?.[key]) : rule === value?.[key]);
+const taskShape = { declaration: Boolean, state: state => states.includes(state) };
+const questionShape = { opened: Number.isFinite, default: value => value !== undefined };
+const windowShape = { fresh: true, cycle: cycle => typeof cycle === 'string' && Boolean(cycle),
+  cycle_started_at: Number.isFinite, resets_at: Number.isFinite };
+const preservationShape = { stop: 'confirmed', reachable: true, work: work => ['clean', 'saved'].includes(work), resources: Array.isArray };
+const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const oid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+const treeMatches = (snapshot, tree, measured = false) => snapshot?.tree === tree && (!measured || sha256(snapshot?.map));
+const incident = (task, identity, evidence) => ({
+  id: 'incident:' + hash(JSON.stringify([task.id, ...identity])), kind: 'incident', parent: task.id, owner: task.owner, state: 'unresolved', ...evidence,
+});
 function meter({ usage, now }, account, name) {
   const window = usage?.result?.accounts?.find?.(row => row.account_id === account)?.meter?.windows?.[name];
-  if (window?.fresh !== true || !fresh(window.observed_at, now, 120)) return;
-  const { cycle, cycle_started_at: start, resets_at: end, used_percent: used } = window;
-  if (typeof cycle === 'string' && cycle && [start, end, used].every(finite) &&
-      start <= window.observed_at && now < end && used >= 0 && used <= 100) return window;
+  if (valid(windowShape, window) && fresh(window.observed_at, now, 120) &&
+      window.cycle_started_at <= window.observed_at && now < window.resets_at && ordered(0, window.used_percent, 100)) return window;
 }
 function runtime(owned, { state, events, now }, prior) {
   const { snapshot, sessions } = state?.result ?? {};
-  const { cursor, events: history, gap, more } = events?.result ?? {};
+  const { cursor, events: history } = events?.result ?? {};
   const observed = snapshot?.observed_at;
-  if (snapshot?.fresh !== true || !fresh(observed, now, 30) || now < prior.at || gap !== false || more !== false ||
+  if (snapshot?.fresh !== true || !fresh(observed, now, 30) || now < prior.at || !valid({ gap: false, more: false }, events?.result) ||
       cursor < prior.cursor || !Array.isArray(history) || history.length !== cursor || !Array.isArray(sessions)) return;
   if (history.some((event, index) => event.seq !== index + 1)) return;
   let completed = prior.completed ?? 0;
@@ -50,7 +61,7 @@ function runtime(owned, { state, events, now }, prior) {
     const run = {};
     for (const { session_id, provider, kind, at, seq, detail } of history) {
       if (session_id !== id || seq <= claim.after) continue;
-      if (provider !== 'claude' || !finite(at) || at < claim.at || at < run.last || at > observed) return;
+      if (provider !== 'claude' || !ordered(at, observed) || at < claim.at || at < run.last) return;
       run.last = at;
       if (['session_started', 'session_ended', 'turn_started', 'compacted'].includes(kind)) run.idle = undefined;
       if (['idle', 'turn_completed'].includes(kind)) run.idle ??= at;
@@ -73,27 +84,26 @@ function runtime(owned, { state, events, now }, prior) {
       owned.set(id, { ...claim, released: true });
     } else return;
   }
-  return { spent: completed + running, completed, stalls };
+  return { spent: completed + running, completed, stalls, cursor };
 }
 const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
-  Array.isArray(gate.passed) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
+  valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
 const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id &&
   decision.state === 'approved' && isDeepStrictEqual(decision.declaration, task.declaration);
 function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets) {
   const { declaration } = task;
-  if (task.hold || !['declared', 'running'].includes(task.state)) return 'held';
+  if (!may(task, ['declared', 'running'])) return 'held';
   if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !isDeepStrictEqual(scope, declaration.scope)) return 'scope';
   if (!declaration.tree || !declaration.target || source?.target !== declaration.target ||
-      source.hull?.verdict !== 'pass' || source.hull.candidate?.tree !== declaration.tree ||
-      source.hull.base?.tree !== source.target || !checksPassed(source.gate, declaration.sha, declaration.checks)) return 'evidence';
+      source.hull?.verdict !== 'pass' || !treeMatches(source.hull.candidate, declaration.tree) ||
+      !treeMatches(source.hull.base, source.target) || !checksPassed(source.gate, declaration.sha, declaration.checks)) return 'evidence';
   if (!/^[a-z0-9][\w-]*$/i.test(id ?? '') || claims.has(id) || !Number.isInteger(policy?.slots) ||
       claims.size >= policy.slots || remaining <= 0 ||
       state.result.sessions.some(session => session.id === id && session.availability !== 'stopped')) return 'reservation';
-  const settings = policy.accounts?.[account];
+  const { band, internal_reset_epoch: plan, resets_left, windows: pacing } = policy.accounts?.[account] ?? {};
   const { id: review, rate } = declaration.rateReview ?? {};
-  if (!windows?.size || !review || !finite(rate) || rate <= 0) return 'unknown-policy';
+  if (!windows?.size || !review || !positive(rate)) return 'unknown-policy';
   if ([...windows.values()].includes(undefined)) return 'unknown-window';
-  const plan = settings?.internal_reset_epoch;
   const weekly = windows.get('seven_day');
   const receipt = resetReceipts?.[account];
   const intents = [...rows.values()].map(row => row.shadow?.resets?.[account]).filter(Boolean);
@@ -101,22 +111,21 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
       !['reset', 'alreadyRedeemed'].includes(receipt.outcome) || !weekly ||
       weekly.cycle !== receipt.cycle || weekly.cycle === intent.cycle))) return 'reset-unconfirmed';
   if (resets[account]) resets[account].confirmed = true;
-  if (plan != null && (!finite(plan) || now > plan)) return 'plan-missed';
-  if (now === plan) return exhausted(weekly) && settings.resets_left?.seven_day > 0 &&
+  if (plan != null && !ordered(now, plan)) return 'plan-missed';
+  if (now === plan) return exhausted(weekly) && resets_left?.seven_day > 0 &&
     !intents.some(intent => intent.at === plan) ? 'reset-due' : 'reset-ineligible';
   if ([...windows.values()].some(exhausted)) return 'exhausted';
   const work = new Map([[id, remaining]]);
   for (const [session, claim] of claims) if (claim.account === account) work.set(session, claim.remaining);
   const active = (running ?? []).filter(session => session.account_id === account);
-  if (active.some(session => !session.id || !finite(session.remaining) || session.remaining < 0)) return 'unknown-policy';
+  if (active.some(session => !session.id || !ordered(0, session.remaining))) return 'unknown-policy';
   for (const { id, remaining } of active) work.set(id, Math.max(work.get(id) ?? 0, remaining));
-  const band = settings?.band;
-  if (!Array.isArray(band) || band.length !== 2 || !band.every(finite) || band[0] < 0 || band[1] < band[0]) return 'unknown-policy';
+  if (!Array.isArray(band) || band.length !== 2 || !band.every(Number.isFinite) || band[0] < 0 || band[1] < band[0]) return 'unknown-policy';
   let underuse = false;
   for (const [name, window] of windows) {
-    const pace = settings.windows?.[name];
-    if (!pace || pace.cycle !== window.cycle || ![pace.baseline, pace.quota, pace.until].every(finite) ||
-        pace.baseline < 0 || pace.baseline > window.used_percent || pace.quota <= 0) return 'unknown-policy';
+    const pace = pacing?.[name];
+    if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent) ||
+        !positive(pace.quota) || !Number.isFinite(pace.until)) return 'unknown-policy';
     const horizon = Math.min(pace.until, window.resets_at, name === 'seven_day' ? plan ?? Infinity : Infinity) - now;
     if (horizon <= 0) return 'unknown-policy';
     const cost = [...work.values()].reduce((sum, seconds) => sum + Math.min(horizon, seconds) * rate / 3600, window.used_percent);
@@ -125,7 +134,7 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
   }
   return underuse ? 'underuse' : 'admit';
 }
-async function check(id, input, rows, save) {
+async function check(id, input, { rows, save, stageOnce }) {
   const task = rows.get(id);
   if (task?.kind !== 'task') return { reason: 'unknown-task' };
   const { now, request, policy } = input;
@@ -133,7 +142,7 @@ async function check(id, input, rows, save) {
   const owned = new Map(Object.entries(structuredClone(previous.owned ?? {})));
   const run = runtime(owned, input, previous);
   const { size, accounts } = task.declaration;
-  if (!finite(size) || size <= 0) return { reason: 'unknown-size' };
+  if (!positive(size)) return { reason: 'unknown-size' };
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
   const depleted = Object.values(previous.owned ?? {}).some(claim => !claim.released && [...windows(claim.account).values()].some(exhausted));
   const spent = run?.spent ?? null;
@@ -148,28 +157,23 @@ async function check(id, input, rows, save) {
   const claims = new Map(reservations.filter(([, claim]) => !claim.released));
   const entries = [];
   for (const [id, at] of run.stalls) {
-    if (task.state !== 'running' || task.hold || !finite(at) || !finite(policy?.stallSeconds) || now - at < policy.stallSeconds ||
+    if (!may(task, ['running']) || !Number.isFinite(at) || !Number.isFinite(policy?.stallSeconds) || now - at < policy.stallSeconds ||
         [...windows(owned.get(id).account).values()].some(window => !window || exhausted(window))) continue;
-    const row = incident(task, ['stall', id, at], { reason: 'stall', session: id, at });
-    if (!rows.has(row.id)) entries.push(row);
+    stageOnce(entries, incident(task, ['stall', id, at], { reason: 'stall', session: id, at }));
   }
   const resets = structuredClone(previous.resets ?? {});
   const measured = windows(request?.account);
   const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, remaining, measured, resets) : 'observed';
-  const cursor = input.events.result.cursor;
   const admitted = verdict === 'admit' || verdict === 'underuse';
   if (verdict === 'reset-due') resets[request.account] = { at: now, cycle: measured.get('seven_day').cycle };
-  if (admitted) owned.set(request.id, { account: request.account, after: cursor, at: now, remaining });
-  const shadow = { at: now, cursor, completed: run.completed, owned: Object.fromEntries(owned), resets, stop };
+  if (admitted) owned.set(request.id, { account: request.account, after: run.cursor, at: now, remaining });
+  const shadow = { at: now, cursor: run.cursor, completed: run.completed, owned: Object.fromEntries(owned), resets, stop };
   if (entries.length || !isDeepStrictEqual(previous, shadow)) await save([...entries, { ...task, shadow }]);
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, owned: shadow.owned };
 }
-const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const oid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
-const measured = (snapshot, tree) => snapshot?.tree === tree && sha256(snapshot?.map);
 export function landingEvidence(d, hull, base, tree) {
-  if (hull?.verdict !== 'pass' || !measured(hull.base, base) ||
-      !measured(hull.candidate, tree) || !Array.isArray(hull.paths) || !Array.isArray(d.paths) || Object.getPrototypeOf(hull.deltas ?? []) !== Object.prototype ||
+  if (hull?.verdict !== 'pass' || !treeMatches(hull.base, base, true) || !treeMatches(hull.candidate, tree, true) ||
+      !Array.isArray(hull.paths) || !Array.isArray(d.paths) || Object.getPrototypeOf(hull.deltas ?? []) !== Object.prototype ||
       !hull.paths.every(path => path !== '.hull/score.json' && d.paths.includes(path))) return false;
   if (!Object.keys(hull.deltas).length || !Array.isArray(d.components) || !d.components.every(name => Object.hasOwn(hull.deltas, name))) return false;
   return Object.entries(hull.deltas).every(([name, delta]) =>
@@ -181,7 +185,7 @@ function hullProof(cwd, candidate, expected, result, declaration) {
   const rev = ref => run('git', ['rev-parse', '--verify', ref]).trim();
   try {
     const checker = fileURLToPath(new URL('../.hull/hull.mjs', import.meta.url));
-    if (createHash('sha256').update(readFileSync(checker)).digest('hex') !== declaration.checker || rev('HEAD^{commit}') !== candidate) return false;
+    if (hash(readFileSync(checker)) !== declaration.checker || rev('HEAD^{commit}') !== candidate) return false;
     const hull = JSON.parse(run(process.execPath, [checker, 'check', '--base', expected]));
     return rev('HEAD^{commit}') === candidate && landingEvidence(declaration, hull, rev(expected + '^{commit}^{tree}'), rev(result + '^{commit}^{tree}'));
   } catch { return false; }
@@ -189,9 +193,8 @@ function hullProof(cwd, candidate, expected, result, declaration) {
 async function preservation(task, native) {
   const { id, owner } = task;
   const proof = structuredClone(await native.preservation(id, owner));
-  if (owner && proof?.task === id && proof.owner === owner && proof.stop === 'confirmed' && proof.reachable === true &&
-      ['clean', 'saved'].includes(proof.work) && Array.isArray(proof.resources))
-    return { ...proof, kind: 'retire', resources: proof.resources.filter(resource => resource?.task === id && resource.owner === owner) };
+  if (owner && owns(id, owner, proof) && valid(preservationShape, proof))
+    return { ...proof, kind: 'retire', resources: proof.resources.filter(resource => owns(id, owner, resource)) };
 }
 async function clean(task, native, intent) {
   for (const resource of intent.plan.resources) {
@@ -211,40 +214,40 @@ async function authorize(task, rows, input, native) {
       !checksPassed(await native.gate(result), result, d.checks) || !hullProof(native.cwd, d.sha, expected, result, d)) return;
   return { kind: 'land', ref: d.ref, expected, result };
 }
+function rowBook(store, { rows: records, revision }) {
+  const rows = new Map(records.map(row => [row.id, row]));
+  const stageOnce = (entries, row) => !rows.has(row.id) && entries.push(row);
+  async function save(entries, expected = revision) {
+    if (expected !== revision) throw Error('revision conflict');
+    for (const row of entries) rows.set(row.id, { ...row, revision: expected + 1 });
+    await store.write(expected, { revision: expected + 1, rows: [...rows.values()] });
+    return ++revision;
+  }
+  function write(expected, row) {
+    const prior = rows.get(row.id);
+    if (row.id.length > 120 || row.id.match(reference)?.[0] !== row.id || !row.id.startsWith(row.kind + ':')) throw Error('invalid record identity');
+    if (row.kind === 'task' && (!valid(taskShape, row) || (prior && !isDeepStrictEqual(prior.declaration, row.declaration))))
+      throw Error('invalid task declaration or state');
+    if (row.kind === 'task' && row.state !== prior?.state && [row.state, prior?.state].some(state => state === 'landed' || state === 'closed'))
+      throw Error('terminal state requires an action receipt');
+    if (row.kind === 'question' && !valid(questionShape, row)) throw Error('question needs opening time and default');
+    if (row.deadline !== undefined && !Number.isFinite(row.deadline)) throw Error('deadline must be a finite timestamp');
+    if (row.deadline > row.opened + 1800000 && !row.reason?.trim()) throw Error('extended deadline needs a reason');
+    return save([{ ...row, actions: prior?.actions, shadow: prior?.shadow }], expected);
+  }
+  return { rows, stageOnce, save, write };
+}
 export function helm(store, lock) {
-  const edit = run => locked(lock, async () => {
-    const book = await store.read();
-    const rows = new Map(book.rows.map(row => [row.id, row]));
-    let revision = book.revision;
-    const save = async (entries, expected = revision) => {
-      if (expected !== revision) throw Error('revision conflict');
-      for (const row of entries) rows.set(row.id, { ...row, revision: expected + 1 });
-      await store.write(expected, { revision: expected + 1, rows: [...rows.values()] });
-      return ++revision;
-    };
-    return run(rows, save);
-  });
+  const edit = run => locked(lock, async () => run(rowBook(store, await store.read())));
   return {
-    write: (expected, row) => edit((rows, save) => {
-      const prior = rows.get(row.id);
-      if (row.id.length > 120 || row.id.match(reference)?.[0] !== row.id || !row.id.startsWith(row.kind + ':'))
-        throw Error('invalid record identity');
-      if (row.kind === 'task' && (!row.declaration || !states.includes(row.state) || (prior && !isDeepStrictEqual(prior.declaration, row.declaration))))
-        throw Error('invalid task declaration or state');
-      if (row.kind === 'task' && row.state !== prior?.state && [row.state, prior?.state].some(state => state === 'landed' || state === 'closed'))
-        throw Error('terminal state requires an action receipt');
-      if (row.kind === 'question' && (!Number.isFinite(row.opened) || row.default === undefined)) throw Error('question needs opening time and default');
-      if (row.deadline !== undefined && !Number.isFinite(row.deadline)) throw Error('deadline must be a finite timestamp');
-      if (row.deadline > row.opened + 1800000 && !row.reason?.trim()) throw Error('extended deadline needs a reason');
-      return save([{ ...row, actions: prior?.actions, shadow: prior?.shadow }], expected);
-    }),
+    write: (expected, row) => edit(book => book.write(expected, row)),
     check: (id, input) => edit(check.bind(null, id, structuredClone(input))),
-    expire: (id, now) => edit((rows, save) => {
+    expire: (id, now) => edit(({ rows, save }) => {
       const row = rows.get(id);
       if (row?.kind === 'question' && row.state === 'open' && now >= (row.deadline ?? row.opened + 1800000))
         return save([{ ...row, state: 'expired', resolution: row.default }]);
     }),
-    stop: (id, replyId, reply) => edit(async (rows, save) => {
+    stop: (id, replyId, reply) => edit(async ({ rows, save, stageOnce }) => {
       const task = rows.get(id);
       let hold = task.hold;
       const resolved = new Set();
@@ -256,10 +259,7 @@ export function helm(store, lock) {
         const known = refs.filter(ref => rows.has(ref));
         for (const ref of known) resolved.add(ref);
         const state = known.length && known.length === refs.length ? 'resolved' : 'unresolved';
-        const row = incident(task, [replyId, index], { state, index, span: reply });
-        if (rows.has(row.id)) continue;
-        if (held) hold ||= 'HOLD';
-        entries.push(row);
+        if (stageOnce(entries, incident(task, [replyId, index], { state, index, span: reply })) && held) hold ||= 'HOLD';
       }
       if (hold !== task.hold) entries.push({ ...task, hold });
       if (entries.length) await save(entries);
@@ -267,12 +267,12 @@ export function helm(store, lock) {
     }),
     act(id, actionId, input, native) {
       const snapshot = structuredClone(input);
-      return edit(async (rows, save) => {
+      return edit(async ({ rows, save }) => {
         const task = rows.get(id);
         if (task?.kind !== 'task') throw Error('task unavailable');
         const actions = task.actions ?? [];
         const action = actions.find(action => action.id === actionId);
-        const digest = hash(snapshot);
+        const digest = hash(JSON.stringify(snapshot));
         let intent = action ?? { id: actionId, digest, input: snapshot };
         if (intent.digest !== digest) throw Error('action input changed');
         if (intent.receipt != null) return intent.receipt;
