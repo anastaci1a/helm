@@ -7,22 +7,26 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
 async function locked(path, identity, run) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const worker = run === undefined;
+  let status;
   try {
     const stat = fstatSync(fd);
-    requireThat(regular(stat) && same(identity, fileIdentity(stat)), 'host lock replaced');
-    const child = spawn('flock', ['-x', '-w', '10', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
-    if ((await once(child, 'exit'))[0] !== 0) throw Error('host lock unavailable');
-    return await run();
+    requireThat((worker ? stat.isDirectory() : regular(stat)) && same(identity, fileIdentity(stat)), 'host lock replaced');
+    const child = spawn('flock', ['-x', ...(worker ? ['-n', '-E', '75'] : ['-w', '10']), '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
+    [status] = await once(child, 'exit');
+    if (status === 0) return worker ? () => closeSync(fd) : await run();
+    requireThat(worker && status === 75, 'host lock unavailable');
   } finally {
-    closeSync(fd);
+    if (!worker || status !== 0) closeSync(fd);
   }
 }
 const reference = /\b(task|promise|question|decision|incident):[\w-]+(?:\.[\w-]+)*/g;
 const operatorHold = /(?<![\p{L}\p{M}\p{N}])HOLD(?![\p{L}\p{M}\p{N}])/iu;
 const signal = /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|incident|question|decision|decided|failed)\b|\?/i;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const digest = value => hash(JSON.stringify(value));
+const digest = (value, replacer) => hash(JSON.stringify(value, replacer));
 const plain = value => value != null && Object.getPrototypeOf(value) === Object.prototype;
+const canonical = (_, value) => plain(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value;
 const text = value => typeof value === 'string' && Boolean(value);
 const requireThat = (allowed, message = 'scope unavailable') => { if (!allowed) throw Error(message); };
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
@@ -268,6 +272,8 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
   return { rows, records, stageOnce, save, write, cas };
 }
 const scopeOf = ({ project, lead, task }) => [project, lead, task];
+const nativeValue = (proof, { key, grant, digest }) =>
+  same(proof?.key, key) && same(proof.grant, grant) && proof.digest === digest ? proof.value : undefined;
 const fileIdentity = ({ dev, ino }) => [dev, ino];
 const regular = stat => stat.isFile() && stat.nlink === 1;
 function directory(path, identity) {
@@ -323,6 +329,8 @@ function validateBook(book, owner, tasks) {
     rows.every(row => roots.has(boundTask(row)) && roots.get(boundTask(row)).owner === tasks.get(boundTask(row))?.worker), 'ambiguous owner book');
   return book;
 }
+const judgeBinding = ({ project, lead, task, turn, cut }, reply, issuer, judge) =>
+  ({ project, lead, task, turn, reply, issuer, config: cut, ...judge });
 const checkedEvidence = (proof, binding, replyHash) => valid(binding, proof) && proof.digest === replyHash &&
   Array.isArray(proof.records) && proof.records.every(row => Array.isArray(row) && row.length === 3 &&
     text(row[0]) && integer(row[1]) && sha256(row[2])) && Array.isArray(proof.receipts) && proof.receipts.every(sha256);
@@ -346,7 +354,7 @@ function importBook(legacy, owner, registration, judgeAt) {
       const { proof, reply, digest: replyHash } = entry, grant = binding.judgment?.(entry);
       const [project, lead] = owner, { config, turn, reply: replyId } = proof ?? {};
       requireThat(row.kind === 'task' && text(row.owner) && text(grant) && (entry.grant === undefined || entry.grant === grant) &&
-        [turn, replyId].every(text) && same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
+        entry.claim === undefined && entry.outcome === undefined && [turn, replyId].every(text) && same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
         typeof reply === 'string' && digest(reply) === replyHash &&
         checkedEvidence(proof, { project, lead, task, issuer: row.owner, ...judgeAt(config) }, replyHash), 'unverified legacy judgment');
       held ||= (pins.get(turn) ?? config) !== config;
@@ -360,7 +368,7 @@ function importBook(legacy, owner, registration, judgeAt) {
 }
 const roles = new Map(Object.entries({
   lead: 'read write check expire act release', worker: 'read write act', reviewer: 'write',
-  hook: 'expire stop', scheduler: 'check expire', replay: 'act', operator: 'hold release',
+  hook: 'expire stop', scheduler: 'check expire', replay: 'act judge', operator: 'hold release',
 }).map(([role, verbs]) => [role, verbs.split(' ')]));
 export function helm(host, credential) {
   const { root, identity, lock } = structuredClone({ root: host.root, identity: host.identity, lock: host.lock });
@@ -461,8 +469,7 @@ export function helm(host, credential) {
       let proof;
       if (shadow) {
         requireThat(sha256(actor.roster) && actor.roster === rosterAt(actor.cut), 'unbound bootstrap');
-        const judge = judgeAt(actor.cut), binding = { project: actor.project, lead: actor.lead, task: id, turn: actor.turn, reply: replyId,
-          issuer: actor.subject, config: actor.cut, ...judge };
+        const judge = judgeAt(actor.cut), binding = judgeBinding(actor, replyId, actor.subject, judge);
         requireThat(text(grant), 'unbound shadow reply');
         proof = structuredClone(await host.checkedReply?.(structuredClone(actor)));
         await live();
@@ -493,6 +500,45 @@ export function helm(host, credential) {
       if (entries.length) await save(entries);
       return result;
     }),
+    judge: async (id, replyId) => {
+      let release, work = Promise.resolve();
+      const step = (finish, reader) => edit('judge', [id, replyId], async ([id, replyId], { rows, save }, actor, live, { rosterAt, judgeAt }) => {
+        requireThat(id === actor.task && actor.operation === 'judge' && actor.issuer === actor.worker &&
+          text(actor.grant) && sha256(actor.roster) && actor.roster === rosterAt(actor.cut));
+        const task = rows.get(id), key = [...scopeOf(actor), 'judge', actor.turn, replyId];
+        const intent = task?.judgments?.find(item => same(item.key, key));
+        requireThat(intent?.grant === actor.grant && same(actor.reply, [replyId, intent.digest]) && digest(intent.reply) === intent.digest &&
+          checkedEvidence(intent.proof, judgeBinding(actor, replyId, actor.issuer, judgeAt(actor.cut)), intent.digest));
+        const { reply, proof, grant, claim, outcome } = intent, binding = { key, digest: digest([key, reply, proof, grant], canonical), grant };
+        requireThat((claim === undefined || claim === binding.digest) && (!finish || claim === finish.claim && same(actor, reader)));
+        if (outcome || (!finish && !(release = await locked(root, identity)))) return { outcome };
+        const entry = { ...intent, claim: binding.digest, ...finish };
+        if (finish || !claim) await save([{ ...task, judgments: task.judgments.map(item => item === intent ? entry : item) }]);
+        return finish ?? { binding, reply, proof, actor, live };
+      });
+      try {
+        const { binding, reply, proof, actor, live, outcome } = await step();
+        if (!binding) return outcome;
+        const { config, model, policy } = proof, abort = new AbortController(), unavailable = { unavailable: true };
+        const { signal } = abort, timer = setTimeout(() => abort.abort(), 1000);
+        work = (async () => {
+          await live();
+          signal.throwIfAborted();
+          const bridge = host.native(structuredClone(actor));
+          let value = nativeValue(await bridge.lookup(structuredClone(binding), signal), binding);
+          if (value === null && !signal.aborted && await host.permits(binding.grant, [...binding.key], binding.digest)) {
+            await live();
+            if (!signal.aborted) value = nativeValue(await bridge.submitOnce(structuredClone(binding), structuredClone({ reply, proof }), signal), binding);
+          }
+          return fields(value, { config, model, policy, complete: value => typeof value === 'boolean' }) ? value : unavailable;
+        })().catch(() => unavailable);
+        const observed = await Promise.race([work, new Promise(resolve => signal.addEventListener('abort', () => resolve(unavailable), { once: true }))]);
+        clearTimeout(timer);
+        return (await step({ outcome: observed, claim: binding.digest }, actor)).outcome;
+      } finally {
+        if (release) void work.then(release);
+      }
+    },
     act: (id, actionId, input) => edit('act', [id, actionId, input], async ([id, actionId, snapshot], { rows, save }, actor, live, { cwd }) => {
       const { kind } = snapshot ?? {};
       const replay = actor.role === 'replay', issuer = replay ? actor.issuer : actor.subject;
@@ -516,7 +562,7 @@ export function helm(host, credential) {
         const binding = { key: [...key, ...step], digest: inputHash, grant };
         const proof = await adapter[method](structuredClone(binding), ...args);
         await live();
-        return same(proof?.key, binding.key) && same(proof.grant, grant) && proof.digest === inputHash ? proof.value : undefined;
+        return nativeValue(proof, binding);
       };
       const permit = async () => requireThat(await host.permits(structuredClone(grant), [...key], inputHash));
       const native = { cwd, target: ref => call('target', ['target', ref], ref),

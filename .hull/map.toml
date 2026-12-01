@@ -9,7 +9,7 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 1134 # Bind callers, pin turn archives and recover checked Stop.
+budget = 1230 # Claim, bound and settle the pinned shadow judge.
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"

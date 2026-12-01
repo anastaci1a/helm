@@ -457,10 +457,10 @@ async function recovery(t, f, run, { old, next, result, replay = result }) {
     deepEqual([read(), commits], [next, Number(!survives)]);
   }
 }
-function checkedStop(f, row, reply = 'reply', judge) {
+function checkedStop(f, row, reply = 'reply', judge, turn = 'first') {
   const { cut, manifest, file } = f.archive(undefined, judge), body = 'HOLD until review.';
   const evidence = { project: lead.project, lead: lead.lead, task: task.id, reply, issuer: lead.worker,
-    config: cut, ...manifest.judge, turn: 'first', digest: sha(body),
+    config: cut, ...manifest.judge, turn, digest: sha(body),
     records: [[task.id, row.revision, sha(row)]], receipts: ['a', 'b', 'c'].map(sha) };
   const stop = (text = body, patch, opener) => f.stop(reply, text,
     { enrollment: 'shadow', grant: evidence.turn, turn: evidence.turn, cut, roster, ...patch }, opener);
@@ -546,4 +546,54 @@ test('shadow Stop commits checked capture and intent once', async t => {
   const { revision, rows } = f.read(), judgments = rows[0].judgments;
   deepEqual([commits, revision, rows.filter(row => row.kind === 'incident').length, judgments.length], [1, 3, 2, 2]);
   deepEqual([judgments[0], judgments[1].key], [intent, key('second')]);
+});
+async function queueJudge(f, turn, judge) {
+  const x = checkedStop(f, f.read().rows[0], 'reply', judge, turn);
+  const { evidence, cut, reply, body } = x, host = f.reopen(ownerKey(lead), { cut });
+  deepEqual(await x.stop(body, {}, { ...host, cut: undefined, checkedReply: () => evidence }), resultHold);
+  return { ...x, bind: (patch, opener = host) => f.bind({ role: 'replay', subject: 'scheduler', issuer: lead.worker,
+    operation: 'judge', cut, roster, turn, grant: turn, reply: [reply, sha(body)], ...patch }, { ...f.host, owners: opener.owners }) };
+}
+test('judge claims off-lock, recovers both interruptions and settles the archived cut once', { timeout: 5000 }, async () => {
+  const f = fixture(), started = Promise.withResolvers(), proceed = Promise.withResolvers();
+  await f.enroll();
+  const a = await queueJudge(f, 'first'), value = { config: a.cut, ...a.manifest.judge, complete: false };
+  const proof = Object.fromEntries(Object.keys(a.evidence).sort().map(key => [key, a.evidence[key]]));
+  const [initial] = f.read().rows[0].judgments, lookups = [], submissions = [], cuts = ['directory-sync', 'write'];
+  const expected = { key: initial.key, grant: initial.grant, digest: sha([initial.key, a.body, proof, initial.grant]) };
+  let receipt = null;
+  f.host.cut = (_, step) => { if (step === cuts[0]) throw Error('worker lost at ' + cuts.shift()); };
+  f.host.native = () => ({ lookup: binding => { lookups.push(binding); return tag(binding, receipt); }, async submitOnce(binding, input) {
+    submissions.push([binding, input]); started.resolve(); await proceed.promise; receipt = value; return tag(binding, receipt);
+  } });
+  await rejects(a.bind().judge(task.id, a.reply), /worker lost at directory-sync/);
+  const active = a.bind().judge(task.id, a.reply);
+  await Promise.race([started.promise, active.then(() => { throw Error('judge did not dispatch'); })]);
+  const b = await queueJudge(f, 'second', { model: sha('second model'), policy: sha('second policy') });
+  const rotated = f.reopen(ownerKey(lead), { cut: b.cut, history: new Map([[a.cut, roster]]) });
+  const [claimed, queued] = f.read().rows[0].judgments;
+  deepEqual([f.read().revision, claimed, queued.proof.config, queued.claim], [4, { ...initial, claim: expected.digest }, b.cut, undefined]);
+  equal(await b.bind().judge(task.id, b.reply), undefined);
+  proceed.resolve(); await rejects(active, /worker lost at write/);
+  const replay = a.bind({}, rotated);
+  deepEqual([await replay.judge(task.id, a.reply), lookups, submissions], [value, [expected, expected], [[expected, { reply: a.body, proof: a.evidence }]]]);
+  const before = f.bytes();
+  deepEqual([await replay.judge(task.id, a.reply), f.bytes()], [value, before]);
+  await rejects(a.bind({ grant: 'rebound' }, rotated).judge(task.id, a.reply), /scope unavailable/);
+  replay.revoke(); await rejects(replay.judge(task.id, a.reply), /scope unavailable/);
+  deepEqual(await b.bind().judge(task.id, b.reply), { unavailable: true });
+  deepEqual([f.read().revision, f.read().rows[0].hold, f.read().rows[0].judgments.map(entry => entry.outcome), lookups.length, submissions.length],
+    [7, 'HOLD', [value, { unavailable: true }], 3, 1]);
+});
+test('judge timeout retains the worker slot and never accepts late evidence', { timeout: 5000 }, async () => {
+  const f = fixture(), late = Promise.withResolvers();
+  await f.enroll();
+  const a = await queueJudge(f, 'first'), b = await queueJudge(f, 'second');
+  let calls = 0, signal;
+  f.host.native = () => ({ lookup: (binding, abort) => { calls++; signal = abort; return late.promise.then(() => tag(binding, null)); } });
+  deepEqual(await a.bind().judge(task.id, a.reply), { unavailable: true });
+  deepEqual([signal.aborted, await b.bind().judge(task.id, b.reply), f.read().revision, calls], [true, undefined, 5, 1]);
+  const before = f.bytes();
+  late.resolve();
+  deepEqual([await a.bind().judge(task.id, a.reply), f.bytes(), calls], [{ unavailable: true }, before, 1]);
 });
