@@ -274,19 +274,17 @@ function directory(path, identity) {
   const stat = lstatSync(path);
   requireThat(stat.isDirectory() && realpathSync(path) === path && same(identity, fileIdentity(stat)), 'registered directory unavailable');
 }
-function read(path, expectedHash) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    requireThat(regular(fstatSync(fd)), 'unverified file');
-    const bytes = readFileSync(fd);
-    requireThat(expectedHash === undefined || hash(bytes) === expectedHash, 'bootstrap digest changed');
-    return JSON.parse(bytes);
-  } finally { closeSync(fd); }
+function withFile(path, flags, run) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | flags);
+  try { return run(fd); } finally { closeSync(fd); }
 }
-function sync(path) {
-  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { fsyncSync(descriptor); } finally { closeSync(descriptor); }
-}
+const read = (path, expectedHash) => withFile(path, constants.O_NONBLOCK, fd => {
+  requireThat(regular(fstatSync(fd)), 'unverified file');
+  const bytes = readFileSync(fd);
+  requireThat(expectedHash === undefined || hash(bytes) === expectedHash, 'bootstrap digest changed');
+  return JSON.parse(bytes);
+});
+const sync = path => withFile(path, 0, fsyncSync);
 function replace(path, value, cut) {
   const temporary = path + '.tmp';
   rmSync(temporary, { force: true });
@@ -316,19 +314,22 @@ function bootstrap(root, cut, roster) {
   return value;
 }
 function validateBook(book, owner, tasks) {
-  const { rows } = book ?? {};
+  const rows = book?.rows;
   requireThat(plain(book) && same(book.owner, owner) && integer(book.revision) && Array.isArray(rows) &&
     rows.every(row => recordIdentity(row) && integer(row.revision) && row.revision <= book.revision), 'invalid owner book');
   const roots = new Map(rows.filter(row => row.kind === 'task').map(row => [row.id, row]));
   requireThat([...roots.values()].every(row => row.parent === undefined && valid(taskShape, row)), 'invalid task root');
   requireThat(new Set(rows.map(row => JSON.stringify([boundTask(row), row.id]))).size === rows.length &&
     rows.every(row => roots.has(boundTask(row)) && roots.get(boundTask(row)).owner === tasks.get(boundTask(row))?.worker), 'ambiguous owner book');
+  return book;
 }
-function importBook(legacy, owner, registration) {
+const checkedEvidence = (proof, binding, replyHash) => valid(binding, proof) && proof.digest === replyHash &&
+  Array.isArray(proof.records) && proof.records.every(row => Array.isArray(row) && row.length === 3 &&
+    text(row[0]) && integer(row[1]) && sha256(row[2])) && Array.isArray(proof.receipts) && proof.receipts.every(sha256);
+function importBook(legacy, owner, registration, judgeAt) {
   requireThat(integer(legacy?.revision) && Array.isArray(legacy.rows) && legacy.rows.every(recordIdentity), 'invalid legacy revision');
   const rows = legacy.rows.map(row => {
-    const binding = registration.binding(row);
-    const { task, approver } = binding ?? {};
+    const binding = registration.binding(row), { task, approver } = binding ?? {};
     requireThat(same([binding?.project, binding?.lead], owner) && registration.tasks.has(task) &&
       (row.kind === 'task' ? row.id === task && row.parent === undefined : row.parent === undefined || row.parent === task), 'unverified legacy owner');
     requireThat(row.kind !== 'decision' || row.state !== 'approved' || text(approver) &&
@@ -340,12 +341,19 @@ function importBook(legacy, owner, registration) {
         [grant[0], grant[3], grant[4]].every(text) && action.digest === digest(action.input), 'unverified legacy grant');
       return { ...action, grant: grant ?? null };
     });
+    const judgments = row.judgments?.map(entry => {
+      const { proof, reply, digest: replyHash } = entry, grant = binding.judgment?.(entry);
+      const [project, lead] = owner, { config, turn, reply: replyId } = proof ?? {};
+      requireThat(row.kind === 'task' && text(row.owner) && text(grant) && (entry.grant === undefined || entry.grant === grant) &&
+        [turn, replyId].every(text) && same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
+        typeof reply === 'string' && digest(reply) === replyHash &&
+        checkedEvidence(proof, { project, lead, task, issuer: row.owner, ...judgeAt(config) }, replyHash), 'unverified legacy judgment');
+      return { ...entry, grant };
+    });
     return { ...row, ...(row.kind !== 'task' && { parent: task }), ...(approver && row.kind === 'decision' && { approver }),
-      ...(actions && { actions }) };
+      ...(actions && { actions }), ...(judgments && { judgments }) };
   });
-  const book = { owner, revision: legacy.revision, rows };
-  validateBook(book, owner, registration.tasks);
-  return book;
+  return validateBook({ owner, revision: legacy.revision, rows }, owner, registration.tasks);
 }
 const roles = new Map(Object.entries({
   lead: 'read write check expire act release', worker: 'read write act', reviewer: 'write',
@@ -392,7 +400,9 @@ export function helm(host, credential) {
       directory(cwd, registration.aliases.get(cwd));
       pinned();
       sync(root);
-      const active = bootstrap(root, registration.cut, registration.roster);
+      const { cut, roster, history } = registration, active = bootstrap(root, cut, roster);
+      const rosterAt = config => config === cut ? roster : history?.get(config);
+      const judgeAt = config => config === cut ? active.judge : bootstrap(root, config, rosterAt(config)).judge;
       const path = join(root, 'book-' + hash(ownerKey) + '.json');
       const publish = async next => {
         await host.beforeWrite?.();
@@ -400,15 +410,14 @@ export function helm(host, credential) {
         replace(path, next, host.cut ?? (() => {}));
       };
       let book;
-      try { book = read(path); }
-      catch (error) {
+      try { book = read(path); } catch (error) {
         if (error.code !== 'ENOENT' || !registration.offlineImport) throw error;
         requireThat(actor.role === 'lead' && verb === 'read');
-        book = importBook(await registration.offlineImport(), owner, registration);
+        book = importBook(await registration.offlineImport(), owner, registration, judgeAt);
         await publish(book);
       }
       validateBook(book, owner, registration.tasks);
-      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd });
+      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd, rosterAt, judgeAt });
     });
   };
   return {
@@ -440,31 +449,22 @@ export function helm(host, credential) {
         return save([{ ...row, state: 'expired', resolution: row.default }]);
     }),
     stop: (id, replyId, reply) => edit('stop', [id, replyId, reply], async ([id, replyId, reply], { rows, save, stageOnce }, actor, live,
-        { registration, active }) => {
-      const task = rows.get(id);
-      requireThat(id === actor.task && task && text(replyId) && typeof reply === 'string' && text(actor.turn) &&
-        actor.protocol === 'v1' && actor.protocol === registration.tasks.get(id).protocol, 'unbound shadow reply');
-      const replyHash = digest(reply);
-      requireThat(same(actor.reply, [replyId, replyHash]), 'unbound shadow reply');
-      const shadow = actor.enrollment === 'shadow';
-      const turnKey = [...scopeOf(actor), 'judge', actor.turn];
+        { registration, rosterAt, judgeAt }) => {
+      const task = rows.get(id), { grant, protocol } = actor, replyHash = typeof reply === 'string' && digest(reply);
+      requireThat(id === actor.task && task && text(replyId) && replyHash && text(actor.turn) &&
+        protocol === 'v1' && protocol === registration.tasks.get(id).protocol && same(actor.reply, [replyId, replyHash]), 'unbound shadow reply');
+      const shadow = actor.enrollment === 'shadow', turnKey = [...scopeOf(actor), 'judge', actor.turn];
       const turnEntries = task.judgments?.filter(item => same(item.key.slice(0, 5), turnKey)) ?? [];
       requireThat(shadow || actor.enrollment === 'legacy' && actor.cut === undefined && !turnEntries.length, 'unbound shadow reply');
-      let key, proof, grant;
+      let key, proof;
       if (shadow) {
-        const current = actor.cut === registration.cut && actor.roster === registration.roster;
-        requireThat(current || sha256(actor.cut) && registration.history?.get(actor.cut) === actor.roster, 'unbound bootstrap');
-        const { judge } = current ? active : bootstrap(root, actor.cut, actor.roster);
-        const binding = { project: actor.project, lead: actor.lead, task: id, turn: actor.turn, reply: replyId,
+        requireThat(sha256(actor.roster) && actor.roster === rosterAt(actor.cut), 'unbound bootstrap');
+        const judge = judgeAt(actor.cut), binding = { project: actor.project, lead: actor.lead, task: id, turn: actor.turn, reply: replyId,
           issuer: actor.subject, config: actor.cut, ...judge };
-        requireThat(text(actor.grant), 'unbound shadow reply');
-        grant = actor.grant;
+        requireThat(text(grant), 'unbound shadow reply');
         proof = structuredClone(await host.checkedReply?.(structuredClone(actor)));
         await live();
-        requireThat(valid(binding, proof) && proof.digest === replyHash &&
-          Array.isArray(proof.records) && proof.records.every(row => Array.isArray(row) && row.length === 3 &&
-            text(row[0]) && integer(row[1]) && sha256(row[2])) &&
-          Array.isArray(proof.receipts) && proof.receipts.every(sha256), 'unbound shadow reply');
+        requireThat(checkedEvidence(proof, binding, replyHash), 'unbound shadow reply');
         key = [...turnKey, replyId];
         requireThat(turnEntries.every(item => valid(judge, item.proof) && item.proof.config === actor.cut), 'judge binding changed');
         const previous = turnEntries.find(item => same(item.key, key));
@@ -504,7 +504,7 @@ export function helm(host, credential) {
       const actions = task.actions ?? [], action = actions.find(action => action.id === actionId);
       const key = [...scopeOf(actor), 'act', actionId], inputHash = digest(snapshot);
       const grant = [issuer, actor.worker, kind, actor.turn, actor.grant, actor.legacy ?? null];
-      requireThat(!replay || action, 'scope unavailable');
+      requireThat(!replay || action);
       if (action && action.grant === null) return;
       requireThat(action ? same(action.grant, grant) && (!action.key || same(action.key, key)) : actor.legacy === undefined);
       let intent = action ?? { id: actionId, key, grant, digest: inputHash, input: snapshot };

@@ -9,7 +9,7 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 1134 # Bind callers and pin Stop evidence to one recoverable owner book.
+budget = 1134 # Bind callers and preserve checked Stop through enrollment and recovery.
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"

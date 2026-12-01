@@ -12,20 +12,19 @@ const question = { id: 'question:1', kind: 'question', state: 'open', opened: 0,
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const sha = value => hash(JSON.stringify(value));
 const cases = {
-  'record revision, frozen declaration and question expiry': async ({ api, read }) => {
-    await rejects(api().write(0, { ...task, hold: 'stale' }), /revision conflict/);
-    await rejects(api().write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
+  'record revision, frozen declaration and question expiry': async ({ f, read }) => {
+    await rejects(f.write(0, { ...task, hold: 'stale' }), /revision conflict/);
+    await rejects(f.write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
     for (const deadline of ['tomorrow', Infinity, NaN, 1800001])
-      await rejects(api().write(1, { ...question, deadline }), deadline === 1800001 ? /needs a reason/ : /finite timestamp/);
-    await api().write(1, question);
-    equal(await api().expire(question.id, 1799999), undefined);
-    equal(await api().expire(question.id, 1800000), 3);
+      await rejects(f.write(1, { ...question, deadline }), deadline === 1800001 ? /needs a reason/ : /finite timestamp/);
+    await f.write(1, question);
+    for (const [now, revision] of [[1799999, undefined], [1800000, 3]])
+      equal(await f.bind({ action: question.id, now }).expire(question.id, now), revision);
     deepEqual(read().rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
   },
-  'frozen action input and concurrent retry': async ({ act, intent, native, store }) => {
-    const input = { kind: 'work', settings: { enabled: true } };
-    const approved = structuredClone(input);
-    store.afterWrite = () => queueMicrotask(() => input.settings.enabled = false);
+  'frozen action input and concurrent retry': async ({ f, act, intent, native }) => {
+    const input = { kind: 'work', settings: { enabled: true } }, approved = structuredClone(input);
+    f.host.beforeWrite = () => queueMicrotask(() => input.settings.enabled = false);
     for (const candidate of [input, approved]) equal(await act(candidate), undefined);
     await rejects(act(input), /action input changed/);
     native.lookup = async () => native.receipt ?? null;
@@ -33,26 +32,26 @@ const cases = {
       input.settings.enabled = false;
       return native.receipt = await delay(30, 'done');
     };
-    const receipts = await Promise.all([act(approved), act(approved)]);
-    deepEqual([intent().input, intent().receipt, native.runs, receipts], [approved, 'done', 2, ['done', 'done']]);
+    const receipts = await Promise.all([act(approved), act(approved)]), saved = intent();
+    deepEqual([saved.input, saved.receipt, native.runs, receipts], [approved, 'done', 2, ['done', 'done']]);
   },
-  'retry recovers from the authoritative store after cache loss': async ({ api, act, intent, native, read }) => {
+  'retry recovers from the authoritative store after cache loss': async ({ f, act, intent, native, read }) => {
     equal(await act(), undefined);
-    await api().write(2, question);
+    await f.write(2, question);
     native.lookup = async () => 'recovered';
-    equal(await api().act(task.id, 'action', { kind: 'work' }, native), 'recovered');
+    equal(await act({ kind: 'work' }), 'recovered');
     deepEqual([intent().receipt, native.runs, read().rows[1].id], ['recovered', 1, question.id]);
   },
-  'whole-reply capture, scoped references and HOLD': async ({ api, act, candidates, read }) => {
-    await api().write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
+  'whole-reply capture, scoped references and HOLD': async ({ f, act, candidates, read }) => {
+    await f.write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
     for (const [index, hold] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
       const reply = `promise:1 done; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n${hold} A workaround. A failure. We decided.`;
       const before = read().revision;
-      equal(await api().write(before, task), before + 1);
+      equal(await f.write(before, task), before + 1);
       equal(read().rows[0].hold, undefined);
-      deepEqual(await api().stop(task.id, reply, reply), { resolved: ['promise:1'], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' });
+      deepEqual(await f.stop(reply, reply), { resolved: ['promise:1'], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' });
       const captured = read();
-      equal((await api().stop(task.id, reply, reply)).correction, null);
+      equal((await f.stop(reply, reply)).correction, null);
       deepEqual(read(), captured);
       deepEqual(candidates().slice(index * 8).map(row => [row.state, row.span]), [['resolved', reply], ...Array(7).fill(['unresolved', reply])]);
       await rejects(act(), /work held/);
@@ -99,10 +98,8 @@ const traces = {
   'reset requires recorded time, exhausted weekly window and stored reset': [
     [observe(100, [], [], { used: 100 }), request(), { reason: 'exhausted' }],
     [reset(100, 100), request(), { reason: 'exhausted' }],
-    [reset(101, 0), request(), { reason: 'reset-ineligible' }],
-    [reset(101, 100, 0), request(), { reason: 'reset-ineligible' }],
-    [reset(101, 100), request(), { reason: 'reset-due' }],
-    [reset(101, 100), request(), { reason: 'reset-unconfirmed' }]],
+    ...[reset(101, 0), reset(101, 100, 0)].map(input => [input, request(), { reason: 'reset-ineligible' }]),
+    ...['reset-due', 'reset-unconfirmed'].map(reason => [reset(101, 100), request(), { reason }])],
   'missed plan does not redeem': [[reset(102, 100), request(), { reason: 'plan-missed' }]],
   'accounts without boundaries hold transfers with unknown time': [
     [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), request('a', codex), { reason: 'unknown-clock', spent: null }]],
@@ -114,33 +111,28 @@ const traces = {
     [observe(100), request('c'), { reason: 'pacing' }],
     [observe(150, [...runA, running('b', 120)], [...history, start('b', 120), ['a', 'compacted', 125], ['a', 'session_started', 125, { source: 'compact' }]]), null, { spent: 70 }]],
   'event gap and backward time hold work': [reserve,
-    [observe(101, [], [], { gap: true }), request('b'), { reason: 'unknown-clock' }],
-    [observe(99), request('b'), { reason: 'unknown-clock' }]],
+    ...[observe(101, [], [], { gap: true }), observe(99)].map(input => [input, request('b'), { reason: 'unknown-clock' }])],
   'twice-size stop persists after restart and retains reservation until confirmed': [reserve,
     [observe(210, runA, history), null, { atSize: true }],
     [observe(310, runA, history), null, { stop: 'twice-size', 'owned.a.released': undefined }],
     [observe(311, stopped, history), null, { reason: 'unknown-clock', spent: null, stop: 'twice-size', 'owned.a.released': undefined }],
     [observe(312, stopped, [...history, end(310)]), null, { stop: 'twice-size', 'owned.a.released': true }]],
   'paused and quota-wait do not stall': [reserve,
-    ['paused'],
-    [idle(140), null, { incidents: [] }],
-    ['running'],
-    [idle(141, 100), null, { incidents: [], stop: 'exhausted' }]],
+    ['paused'], [idle(140), null, { incidents: [] }],
+    ['running'], [idle(141, 100), null, { incidents: [], stop: 'exhausted' }]],
   'active turn is not a stall': [reserve,
     [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), null, { incidents: [] }]],
-  'one incident per stall': [reserve,
-    [idle(140), null, { incidents: [['stall', 120]] }],
-    [idle(141), null, { incidents: [['stall', 120]] }]],
+  'one incident per stall': [reserve, ...[140, 141].map(now => [idle(now), null, { incidents: [['stall', 120]] }])],
 };
-for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ api, read, candidates }) => {
-  await api().write(1, approval);
+for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ f, read, candidates }) => {
+  await f.write(1, approval);
   for (const [input, request, expected] of trace) {
-    if (typeof input === 'string') await api().write(read().revision, { ...shadowTask, state: input });
-    else {
-      const verdict = await api().check(task.id, { ...input, request });
-      const actual = { ...verdict, incidents: candidates().map(row => [row.reason, row.at]) };
-      for (const [key, value] of Object.entries(expected)) deepEqual(key.split('.').reduce((node, part) => node[part], actual), value, key);
+    if (typeof input === 'string') {
+      await f.write(read().revision, { ...shadowTask, state: input });
+      continue;
     }
+    const actual = { ...await f.check(input, request), incidents: candidates().map(row => [row.reason, row.at]) };
+    for (const [key, value] of Object.entries(expected)) deepEqual(key.split('.').reduce((node, part) => node[part], actual), value, key);
   }
 };
 const repo = mkdtempSync(tmpdir() + '/hull-');
@@ -153,9 +145,8 @@ git('checkout', '-q', '--detach', 'b892ea15614ef7019addad91f2cc4e05fd419264');
 const [previous, result] = git('rev-parse', 'HEAD^', 'HEAD').split('\n');
 const moved = git('commit-tree', previous + '^{tree}', '-p', previous, '-m', 'target moved');
 const refreshed = git('commit-tree', 'HEAD^{tree}', '-p', moved, '-p', result, '-m', 'rebuilt merge');
-const checker = import.meta.dirname + '/../.hull/hull.mjs';
+const checker = import.meta.dirname + '/../.hull/hull.mjs', artifact = 'a'.repeat(64);
 const hull = JSON.parse(shell(process.execPath, [checker, 'check', '--base', previous]));
-const artifact = 'a'.repeat(64);
 const landing = { ...task.declaration, ref: 'refs/heads/main', sha: result, checker: hull.checker,
   paths: [...hull.paths, '.hull/score.json'], components: ['helm'], positive: hull.deltas, checks: ['unit'] };
 for (const [name, patch, components = landing.components, accepted = false] of [
@@ -170,8 +161,7 @@ for (const [name, patch, components = landing.components, accepted = false] of [
 const lifecycle = {
   'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
   'moved target requires fresh approval and conditional update': [
-    [{ at: moved }],
-    [{ fresh: true, race: previous }, 'refused', 1],
+    [{ at: moved }], [{ fresh: true, race: previous }, 'refused', 1],
     [{ at: moved, fresh: true, action: 'fresh' }, refreshed, 2, 'landed']],
   'checker binding survives matching approval': [[{ declaration: { checker: artifact } }]],
   'candidate must match before Hull': [[{ declaration: { sha: previous }, moveHead: true }]],
@@ -183,21 +173,19 @@ const lifecycle = {
   'supplied receipt cannot hide changed paths': [[{ declaration: { paths: [] }, input: { hull: { ...hull, paths: [] } } }]],
   'label and commit note alone refuse': [[{ input: { review: undefined, label: 'approved', note: 'Hull-New: helm allow' } }]],
   'interrupted landing stays unknown until receipt and target agree': [
-    [{ lost: true }, null, 1],
-    [{}, null, 1],
+    [{ lost: true }, null, 1], [{}, null, 1],
     [{ recover: true, observed: previous }, null, 1],
     [{ recover: true }, result, 1, 'landed']],
   'no-code close requires reviewed artifact hash': [undefined, hull.checker, artifact]
     .map(hash => [{ input: { kind: 'close', artifact: hash } }, ...(hash === artifact ? [artifact, 0, 'closed'] : [])]),
   'unknown retirement stop keeps files': [[{ input: { kind: 'retire' }, stop: 'unknown' }]],
   'retirement requires reachable commits and preserved work': [
-    [{ input: { kind: 'retire' }, reachable: false }],
-    [{ input: { kind: 'retire' }, work: 'dirty' }],
+    [{ input: { kind: 'retire' }, reachable: false }], [{ input: { kind: 'retire' }, work: 'dirty' }],
     [{ input: { kind: 'retire' }, work: 'saved' }, 'cleaned', 2]],
   'execution-time stop becomes unknown after intent': [[{ input: { kind: 'retire' }, loseStop: true }]],
   'execution-time owner changes before second removal': [[{ input: { kind: 'retire' }, transfer: true }, 'refused', 1]],
 };
-for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ api, act, intent, native, read, store, t }) => {
+for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f, act, intent, native, read, t }) => {
   const [[first]] = trace;
   if (first.moveHead) {
     const run = t.mock.method(childProcess, 'execFileSync', (bin, ...args) => {
@@ -212,8 +200,8 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ ap
   }
   const declaration = first.input?.kind === 'close' ? task.declaration : { ...landing, ...first.declaration };
   const review = { ...approval, declaration, expected: previous, result: first.result ?? result, parent: first.parent ?? task.id, artifact };
-  await store.write(1, { revision: 2, rows: [{ ...task, state: 'reviewed', declaration }, ...(first.parent ? [{ ...task, id: first.parent, declaration }] : []), review] });
-  await rejects(api().write(2, { ...read().rows[0], state: 'landed' }), /requires an action receipt/);
+  await f.enroll([{ ...task, state: 'reviewed', declaration }, ...(first.parent ? [{ ...task, id: first.parent, declaration }] : []), review], 2);
+  await rejects(f.write(2, { ...read().rows[0], state: 'landed' }), /requires an action receipt/);
   const files = { owned: task.owner, next: task.owner, foreign: 'other', sibling: task.owner };
   let target = previous;
   for (const [step, receipt = 'refused', effects = 0, state = 'reviewed'] of trace) {
@@ -221,11 +209,11 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ ap
     const stop = () => step.loseStop && read().rows[0].actions?.length ? undefined : step.stop ?? 'confirmed';
     if (step.fresh) {
       const revision = read().revision;
-      equal(await api().write(revision, { ...review, expected: target, result: refreshed }), revision + 1);
+      equal(await f.write(revision, { ...review, expected: target, result: refreshed }), revision + 1);
     }
-    native.gate = async sha => ({ sha: step.gateSha ?? sha, passed: ['unit'] });
-    native.target = async () => step.observed ?? target;
-    native.lookup = async () => step.recover ? result : undefined;
+    native.gate = sha => ({ sha: step.gateSha ?? sha, passed: ['unit'] });
+    native.target = () => step.observed ?? target;
+    native.lookup = () => step.recover ? result : undefined;
     native.preservation = async () => ({ task: task.id, owner: task.owner, stop: stop(), reachable: step.reachable ?? true,
       work: step.work ?? 'clean', resources: Object.entries(files).map(([id, owner]) => ({ id, owner, task: id === 'sibling' ? 'task:2' : task.id })) });
     native.remove = async (_, resource) => {
@@ -247,8 +235,7 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ ap
     deepEqual([read().rows[0].state, native.runs, Object.keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
-test('vendored Hull matches the pinned upstream bytes', () => equal(createHash('sha256')
-  .update(readFileSync(checker)).digest('hex'), '7351b57b9d4aebcc43e45dc16f0c0a9e012a51fa16c94b3a48dc2bc060402449'));
+test('vendored Hull matches the pinned upstream bytes', () => equal(hash(readFileSync(checker)), '7351b57b9d4aebcc43e45dc16f0c0a9e012a51fa16c94b3a48dc2bc060402449'));
 const roster = sha('offline roster');
 const json = path => JSON.parse(readFileSync(path));
 const put = (path, value) => writeFileSync(path, JSON.stringify(value));
@@ -257,10 +244,9 @@ const ownerKey = actor => JSON.stringify([actor.project, actor.lead]);
 const lead = { project: 'project', lead: 'lead', worker: task.owner, task: task.id, role: 'lead', subject: 'lead' };
 const tag = ({ key, digest, grant }, value) => ({ key, digest, grant, value });
 const resultHold = { resolved: [], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' };
-function fixture(initial = [task], registrant = lead) {
-  const root = mkdtempSync(repo + '/state-'), lock = root + '/helm.lock';
+function fixture(initial = [task]) {
+  const root = mkdtempSync(repo + '/state-'), lock = root + '/helm.lock', leases = new Map(), owners = new Map();
   writeFileSync(lock, '');
-  const leases = new Map(), owners = new Map();
   const host = { root, identity: identity(root), lock: identity(lock), owners,
     authenticate: token => leases.get(token), permits: () => true };
   const archive = (policy = observe(100).policy, judge = { model: sha('model'), policy: sha('rules') }) => {
@@ -268,79 +254,68 @@ function fixture(initial = [task], registrant = lead) {
     put(file, manifest);
     return { manifest, cut, file };
   };
+  const bookPath = actor => root + '/book-' + hash(ownerKey(actor)) + '.json';
   const register = (actor, rows) => {
-    const key = ownerKey(actor);
-    const taskRows = rows.filter(row => row.kind === 'task');
-    const tasks = new Map([...taskRows.map(row => [row.id, { worker: row.owner, protocol: 'v1' }]),
-      [actor.task, { worker: actor.worker, protocol: 'v1' }]]);
-    const cwd = actor.cwd ?? repo;
+    const key = ownerKey(actor), cwd = actor.cwd ?? repo;
+    const tasks = new Map(rows.filter(row => row.kind === 'task').map(row => [row.id, { worker: row.owner, protocol: 'v1' }]));
+    tasks.set(actor.task, { worker: actor.worker, protocol: 'v1' });
     owners.set(key, { cwd, aliases: new Map([[cwd, identity(cwd)]]), tasks, roster, cut: archive().cut });
-    return root + '/book-' + hash(key) + '.json';
+    return bookPath(actor);
   };
-  const path = register(registrant, initial), read = () => json(path);
+  const path = register(lead, initial), bytes = () => readFileSync(path, 'utf8'), read = () => JSON.parse(bytes());
   const bind = (patch = {}, opener = host) => {
     const token = Symbol();
-    leases.set(token, { ...registrant, ...patch });
+    leases.set(token, { ...lead, ...patch });
     return { ...helm(opener, token), revoke: () => leases.delete(token) };
   };
-  const enroll = (rows = initial, revision = 1, actor = registrant, binding = row =>
+  const enroll = (rows = initial, revision = 1, actor = lead, binding = row =>
     ({ ...actor, task: row.parent ?? (row.kind === 'task' ? row.id : actor.task), approver: actor.subject })) => {
     const key = ownerKey(actor);
     register(actor, rows);
-    const offlineImport = () => ({ revision, rows: rows.map(row => ({ revision, ...row })) });
-    const registered = { ...owners.get(key), offlineImport, binding };
-    const offline = { ...host, owners: new Map(owners).set(key, registered) };
+    const offlineImport = () => ({ revision, rows: rows.map(row => row.revision === undefined ? { ...row, revision } : row) });
+    const offline = { ...host, owners: new Map(owners).set(key, { ...owners.get(key), offlineImport, binding }) };
     return bind(actor, offline).read(actor.task);
   };
   const write = (expected, row, patch) => bind({ approval: sha([expected, row]), ...patch }).write(expected, row);
   const act = (input = { kind: 'work' }, action = 'action', patch, opener) => bind({ action, operation: input.kind,
-    turn: 'turn', grant: action, ...patch }, opener).act(patch?.task ?? registrant.task, action, input);
-  const hook = (reply, body, patch, opener) => bind({ role: 'hook', subject: registrant.worker, protocol: 'v1',
-    enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener);
+    turn: 'turn', grant: action, ...patch }, opener).act(patch?.task ?? lead.task, action, input);
+  const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: lead.worker, protocol: 'v1',
+    enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(lead.task, reply, body);
   const check = (input, request, patch) => {
     host.observe = () => input;
-    const key = ownerKey({ ...registrant, ...patch }), registration = owners.get(key);
+    const key = ownerKey({ ...lead, ...patch }), registration = owners.get(key);
     const next = new Map(owners).set(key, { ...registration, cut: archive(input.policy).cut });
-    return bind({ observation: sha(request ?? null), ...patch }, { ...host, owners: next }).check(patch?.task ?? registrant.task, request);
+    return bind({ observation: sha(request ?? null), ...patch }, { ...host, owners: next }).check(patch?.task ?? lead.task, request);
   };
-  return { host, archive, register, enroll, read, path, bind, write, act, hook, check };
+  return { host, archive, enroll, read, bytes, path, bookPath, bind, write, act, stop, check };
 }
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   const f = fixture([Object.hasOwn(traces, name) ? shadowTask : task]);
   const view = ({ approver, ...row }) => row;
-  const read = () => ({ revision: f.read().revision, rows: f.read().rows.map(view) });
-  const intent = (id = 'action') => read().rows[0].actions.find(action => action.id === id);
-  const store = { write: (revision, data) => { equal(revision, 1); return f.enroll(data.rows, data.revision); } };
-  f.host.beforeWrite = () => store.afterWrite?.();
-  const native = { runs: 0, lookup: async () => undefined };
-  native.run = async (id, input) => {
+  const read = () => { const book = f.read(); return { ...book, rows: book.rows.map(view) }; };
+  const intent = (id = 'action') => f.read().rows[0].actions.find(action => action.id === id);
+  const native = { runs: 0, lookup: () => undefined, async run(id, input) {
     const saved = intent(id);
     deepEqual([input, saved.digest], [saved.plan ?? saved.input, sha(saved.input)]);
     native.runs++;
     return native.effect?.(input);
-  };
+  } };
   f.host.native = () => Object.fromEntries(['run', 'lookup', 'target', 'gate', 'preservation', 'remove'].map(method =>
     [method, async (binding, ...args) => tag(binding, await native[method](
       ...(['run', 'lookup', 'remove'].includes(method) ? [binding.key[4]] : []), ...args))]));
-  const api = () => ({ write: f.write, expire: (action, now) => f.bind({ action, now }).expire(action, now),
-    stop: (id, reply, body) => f.hook(reply, body).stop(id, reply, body),
-    check: (_, { request, ...input }) => f.check(input, request),
-    act: (_, action, input) => f.act(input, action, {}, { ...f.host }) });
   if (!Object.hasOwn(lifecycle, name)) await f.enroll();
-  await prove({ api, act: f.act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, store, t });
+  await prove({ f, act: f.act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, t });
 });
-
 const otherTask = { ...shadowTask, id: 'task:other' };
 test('O02 strict writer refuses a foreign-parent public approval at revision 1', async () => {
   const f = fixture([shadowTask, otherTask]);
   await f.enroll();
-  const before = readFileSync(f.path, 'utf8');
+  const before = f.bytes();
   let effects = 0;
   f.host.beforeWrite = () => effects++;
   await rejects(f.write(1, { ...approval, parent: 'task:other' }), /scope unavailable/);
-  deepEqual([f.read().revision, readFileSync(f.path, 'utf8'), effects], [1, before, 0]);
+  deepEqual([f.read().revision, f.bytes(), effects], [1, before, 0]);
 });
-
 test('same-task approval required to admit', async () => {
   const foreign = { ...approval, parent: otherTask.id };
   const original = fixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
@@ -349,8 +324,7 @@ test('same-task approval required to admit', async () => {
   const certified = original.read();
   await f.enroll(certified.rows, certified.revision);
   deepEqual(f.read(), certified);
-  const b = f.bind({ task: otherTask.id });
-  const signed = { ...foreign, revision: 2, approver: lead.subject };
+  const b = f.bind({ task: otherTask.id }), signed = { ...foreign, revision: 2, approver: lead.subject };
   deepEqual(await b.read(approval.id), signed);
   equal(await f.bind().read(approval.id), undefined);
   let effects = 0;
@@ -359,7 +333,6 @@ test('same-task approval required to admit', async () => {
   deepEqual([result.reason, result.owned, effects], ['scope', {}, 0]);
   deepEqual(await b.read(approval.id), signed);
 });
-
 test('legacy import refuses an orphan and uncertified evidence before publication', async () => {
   for (const row of [{ ...approval, parent: otherTask.id }, { ...question, parent: otherTask.id }, approval]) {
     const f = fixture([shadowTask]);
@@ -368,7 +341,6 @@ test('legacy import refuses an orphan and uncertified evidence before publicatio
     throws(f.read, { code: 'ENOENT' });
   }
 });
-
 test('all four public task rewrites preserve a protected operator hold', async () => {
   const f = fixture(), operator = { role: 'operator', subject: 'operator' };
   await f.enroll();
@@ -376,16 +348,14 @@ test('all four public task rewrites preserve a protected operator hold', async (
   for (const [n, body] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
     const before = f.read().revision;
     equal(await f.write(before, task), before + 1);
-    deepEqual(await f.hook(String(n), body).stop(task.id, String(n), body), { ...resultHold, hold: 'protected' });
+    deepEqual(await f.stop(String(n), body), { ...resultHold, hold: 'protected' });
     deepEqual([(await f.bind().read(task.id)).hold, (await f.bind().read(task.id)).holder], ['protected', operator.subject]);
   }
-  const revision = f.read().revision;
-  await rejects(f.bind().release(revision), /scope unavailable/);
-  await rejects(f.bind({ ...operator, subject: 'other' }).release(revision), /scope unavailable/);
+  const { revision } = f.read();
+  for (const actor of [{}, { ...operator, subject: 'other' }]) await rejects(f.bind(actor).release(revision), /scope unavailable/);
   equal(await f.bind(operator).release(revision), revision + 1);
   equal((await f.bind().read(task.id)).hold, undefined);
 });
-
 test('caller, grant and scoped native receipt precede lookup and cached results', async () => {
   const f = fixture(), a = f.act, input = { kind: 'work' }, action = 'work';
   const b = { lead: 'other', subject: 'other', worker: 'second' }, project = { project: 'other-project', cwd: repo + '/clone' };
@@ -403,17 +373,26 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   equal(await first.write(before, question), before + 1);
   equal(await a(input, action), undefined);
   await rejects(a(input, action, { ...b, ...replay }), /scope unavailable/);
-  const other = { ...lead, ...b };
-  const otherPath = f.register(other, []), empty = f.bind(other);
+  const other = { ...lead, ...b }, otherPath = f.bookPath(other);
   await f.enroll([], 0, other);
-  equal(await empty.read(question.id), undefined);
+  equal(await f.bind(other).read(question.id), undefined);
   await f.write(0, { ...shadowTask, owner: other.worker }, other);
-  const saved = readFileSync(f.path, 'utf8');
+  const saved = f.bytes();
   await rejects(f.write(f.read().revision, { ...question, parent: otherTask.id }, worker), /scope unavailable/);
   await rejects(f.write(f.read().revision, { ...approval, declaration: task.declaration }, worker), /bound signer/);
   await rejects(a(input, action, { ...worker, operation: 'retire' }), /scope unavailable/);
   await f.check(observe(100), null, { ...b, role: 'scheduler' });
-  deepEqual([runs.length, lookups.length, readFileSync(f.path, 'utf8')], [1, 0, saved]);
+  const foreignBook = json(otherPath), registered = f.host.owners.get(ownerKey(lead));
+  for (const cwd of ['linked-a', 'linked-b'].map(name => repo + '/' + name)) {
+    git('worktree', 'add', '-q', '--detach', cwd);
+    equal(git('-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'), repo + '/.git');
+    registered.aliases.set(cwd, identity(cwd));
+    deepEqual(await f.bind({ cwd }).read(question.id), f.read().rows.find(row => row.id === question.id));
+    await rejects(f.check(observe(100), null, { ...b, cwd, role: 'scheduler' }), /scope unavailable/);
+  }
+  const duplicate = new Map(f.host.owners).set(ownerKey({ ...lead, ...project }), registered);
+  throws(() => f.bind({}, { ...f.host, owners: duplicate }), /ambiguous project registration/);
+  deepEqual([runs.length, lookups.length, f.bytes(), json(otherPath)], [1, 0, saved, foreignBook]);
   equal(await a(input, action, b), 'other receipt');
   await f.enroll([task], 1, { ...lead, ...project });
   equal(await a(input, action, project), 'other receipt');
@@ -428,16 +407,14 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   await rejects(a(input, action), /scope unavailable/);
   lookup = binding => tag(binding, 'scoped receipt');
   equal(await a(input, action, replay), 'scoped receipt');
-  const settled = readFileSync(f.path, 'utf8'), counts = [runs.length, lookups.length];
+  const settled = f.bytes(), counts = [runs.length, lookups.length];
   for (const patch of [{ ...replay, issuer: 'other' }, { turn: 'other' }, { operation: 'land' }, { grant: 'other' },
     { legacy: 'old' }, worker, { ...b, ...replay }, { task: otherTask.id }, { cwd: '/' }])
     await rejects(a(input, action, patch), /scope unavailable/);
   equal(await a(input, action, replay), 'scoped receipt');
   first.revoke();
-  await rejects(first.read(question.id), /scope unavailable/);
-  await rejects(first.act(task.id, action, input), /scope unavailable/);
-  deepEqual([f.read().revision, json(otherPath).revision, runs.length, lookups.length, readFileSync(f.path, 'utf8')],
-    [4, 4, ...counts, settled]);
+  for (const retry of [() => first.read(question.id), () => first.act(task.id, action, input)]) await rejects(retry, /scope unavailable/);
+  deepEqual([f.read().revision, json(otherPath).revision, runs.length, lookups.length, f.bytes()], [4, 4, ...counts, settled]);
   fs.linkSync(f.path, f.path + '.alias');
   await rejects(f.bind().read(task.id), /unverified file/);
   fs.unlinkSync(f.path + '.alias');
@@ -445,16 +422,14 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   await rejects(f.bind().read(task.id), { code: 'ENOENT' });
   fs.renameSync(f.path + '.saved', f.path);
 });
-
 test('legacy action uses only a certified original namespace', async () => {
   const f = fixture(), input = { kind: 'work' }, old = { id: 'old', digest: sha(input), input };
   const grant = [lead.subject, lead.worker, 'work', 'turn', 'old', 'original-key'];
   await f.enroll([{ ...task, actions: [old] }], 8, lead, () => ({ ...lead, action: () => grant }));
-  const before = readFileSync(f.path, 'utf8'), lookups = [];
+  const before = f.bytes(), lookups = [];
   f.host.native = () => ({ lookup: binding => { lookups.push(binding); return tag(binding, 'recovered'); } });
-  await rejects(f.act(input, 'old'), /scope unavailable/);
-  await rejects(f.act(input, 'old', { legacy: 'rebound' }), /scope unavailable/);
-  deepEqual([lookups, readFileSync(f.path, 'utf8')], [[], before]);
+  for (const legacy of [undefined, 'rebound']) await rejects(f.act(input, 'old', { legacy }), /scope unavailable/);
+  deepEqual([lookups, f.bytes()], [[], before]);
   equal(await f.act(input, 'old', { legacy: grant.at(-1) }), 'recovered');
   deepEqual([lookups[0].grant, f.read().revision], [grant, 9]);
   const held = fixture();
@@ -463,87 +438,112 @@ test('legacy action uses only a certified original namespace', async () => {
   equal(await held.act(input, 'old'), undefined);
   deepEqual(held.read().rows[0].actions, [{ ...old, grant: null }]);
 });
-
-test('shadow Stop commits checked capture and intent once', async t => {
-  const f = fixture(), body = 'HOLD until review.', reply = 'reply';
-  await f.enroll();
-  const old = readFileSync(f.path, 'utf8'), { cut, manifest, file } = f.archive();
-  const { model, policy } = manifest.judge;
-  let turn = 'first', commits = 0;
-  const evidence = { project: lead.project, lead: lead.lead, task: task.id, reply, issuer: lead.worker,
-    config: cut, model, policy, records: [[task.id, 1, sha(f.read().rows[0])]], receipts: ['a', 'b', 'c'].map(sha) };
-  const checked = actor => ({ ...evidence, turn: actor.turn, digest: actor.reply[1] });
-  const stop = (text = body, patch, opener) => f.hook(reply, text,
-    { enrollment: 'shadow', grant: turn, turn, cut, roster, ...patch }, opener).stop(task.id, reply, text);
-  await rejects(stop(), /unbound shadow reply/);
-  equal(readFileSync(f.path, 'utf8'), old);
-  f.host.checkedReply = checked;
-  await rejects(stop(body, { cut: undefined }), /unbound bootstrap/);
-  await rejects(stop(body, { protocol: 'other' }), /unbound shadow reply/);
-  deepEqual(await stop(), resultHold);
-  const next = readFileSync(f.path, 'utf8'), [held, capture] = f.read().rows;
-  const key = turn => [lead.project, lead.lead, task.id, 'judge', turn, reply];
-  const intent = { key: key(turn), grant: turn, digest: sha(body), proof: { ...evidence, turn, digest: sha(body) }, reply: body, result: resultHold };
-  deepEqual(held, { ...JSON.parse(old).rows[0], revision: 2, hold: 'HOLD', judgments: [intent] });
-  deepEqual([f.read().revision, capture.revision, capture.kind, capture.state, capture.index, capture.span],
-    [2, 2, 'incident', 'unresolved', 0, body]);
-  const cached = { ...resultHold, correction: null }, order = ['write', 'file-sync', 'rename', 'directory-sync'];
-  for (const [phase, survives] of [['write', false], ['file-sync', false], ['rename', false], ['rename', true], ['directory-sync', true], ['failed-sync', true]]) {
-    writeFileSync(f.path, old);
-    const calls = [];
+const cached = { ...resultHold, correction: null }, order = ['write', 'file-sync', 'rename', 'directory-sync'];
+const cuts = [['write', false], ['file-sync', false], ['rename', false], ['rename', true], ['directory-sync', true], ['failed-sync', true]];
+async function recovery(t, f, run, { old, next, result, replay = result }) {
+  const restore = () => old === undefined ? rmSync(f.path, { force: true }) : writeFileSync(f.path, old);
+  const read = () => fs.existsSync(f.path) ? f.bytes() : undefined;
+  for (const [phase, survives] of cuts) {
+    restore();
+    const calls = [], syncFails = phase === 'failed-sync';
     f.host.cut = (file, step) => {
       equal(file, f.path);
       calls.push(step);
-      if (phase === 'failed-sync' && step === 'rename') {
+      if (syncFails && step === 'rename') {
         t.mock.method(fs, 'fsyncSync', fd => { equal(fs.fstatSync(fd).isDirectory(), true); throw Error('fsync failed'); }, { times: 1 });
         syncBuiltinESMExports();
       }
       if (step === phase) throw Error('writer lost');
     };
-    try { await rejects(stop(), phase === 'failed-sync' ? /fsync failed/ : /writer lost/); }
+    try { await rejects(run(), syncFails ? /fsync failed/ : /writer lost/); }
     finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
-    deepEqual(calls, order.slice(0, order.indexOf(phase === 'failed-sync' ? 'rename' : phase) + 1));
-    equal(readFileSync(f.path, 'utf8'), calls.includes('rename') ? next : old);
-    if (phase === 'rename' && !survives) writeFileSync(f.path, old);
-    equal(readFileSync(f.path, 'utf8'), survives ? next : old);
-    commits = 0;
+    const steps = order.slice(0, order.indexOf(syncFails ? 'rename' : phase) + 1);
+    deepEqual([calls, read()], [steps, steps.includes('rename') ? next : old]);
+    if (phase === 'rename' && !survives) restore();
+    equal(read(), survives ? next : old);
+    let commits = 0;
     f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
-    deepEqual(await stop(), survives ? cached : resultHold);
-    deepEqual(await stop(), cached);
-    deepEqual([readFileSync(f.path, 'utf8'), commits], [next, Number(!survives)]);
+    deepEqual([await run(), await run()], [survives ? replay : result, replay]);
+    deepEqual([read(), commits], [next, Number(!survives)]);
   }
+}
+function checkedStop(f, row) {
+  const { cut, manifest, file } = f.archive(), reply = 'reply', body = 'HOLD until review.';
+  const evidence = { project: lead.project, lead: lead.lead, task: task.id, reply, issuer: lead.worker,
+    config: cut, ...manifest.judge, turn: 'first', digest: sha(body),
+    records: [[task.id, row.revision, sha(row)]], receipts: ['a', 'b', 'c'].map(sha) };
+  const stop = (text = body, patch, opener) => f.stop(reply, text,
+    { enrollment: 'shadow', grant: evidence.turn, turn: evidence.turn, cut, roster, ...patch }, opener);
+  return { cut, manifest, file, reply, body, evidence, stop };
+}
+test('exact parent Stop and charges survive interrupted owner import', async t => {
+  const f = fixture([shadowTask]);
+  const shadow = { at: 100, cursor: 0, completed: 0, owned: { legacy: { account, after: 0, at: 99, remaining: 100 } } };
+  let legacy = { revision: 1, rows: [{ ...shadowTask, shadow, revision: 1 }] };
+  const { reply, body, evidence: proof, stop } = checkedStop(f, legacy.rows[0]), grant = proof.turn;
+  const parent = git('show', '2e2ca964a112cf3681ce4837af85576ed3b94627:src/helm.mjs');
+  const { helm: previous } = await import('data:text/javascript;base64,' + Buffer.from(parent).toString('base64'));
+  const prior = previous({ read: () => legacy, write: (_, book) => { legacy = book; } }, f.path + '.parent', { checkedReply: () => proof });
+  deepEqual([await prior.stop(task.id, reply, body), await prior.stop(task.id, reply, body)], [resultHold, cached]);
+  const [row, capture] = legacy.rows, [judgment] = row.judgments;
+  deepEqual([legacy.revision, judgment.grant], [2, undefined]);
+  const enroll = certified => f.enroll(legacy.rows, legacy.revision, lead, record => ({ ...lead, task: record.parent ?? record.id,
+    judgment: entry => certified && sha(entry) === sha(judgment) ? grant : undefined }));
+  const imported = { ...row, judgments: [{ ...judgment, grant }] }, next = { owner: [lead.project, lead.lead], revision: 2, rows: [imported, capture] };
+  f.host.checkedReply = () => proof;
+  await recovery(t, f, () => enroll(true), { next: JSON.stringify(next), result: imported });
+  deepEqual([await f.bind().read(task.id), await stop(), await stop()], [imported, cached, cached]);
+  await rejects(stop(body, { grant: 'rebound' }), /scope unavailable/);
+  equal(f.bytes(), JSON.stringify(next));
+  rmSync(f.path);
+  await rejects(enroll(false), /unverified legacy judgment/);
+  throws(f.read, { code: 'ENOENT' });
+});
+test('shadow Stop commits checked capture and intent once', async t => {
+  const f = fixture();
+  await f.enroll();
+  const old = f.bytes(), { body, reply, cut, manifest, file, evidence, stop } = checkedStop(f, f.read().rows[0]);
+  let commits = 0;
+  await rejects(stop(), /unbound shadow reply/);
+  equal(f.bytes(), old);
+  f.host.checkedReply = actor => ({ ...evidence, turn: actor.turn, digest: actor.reply[1] });
+  await rejects(stop(body, { cut: undefined }), /unbound bootstrap/);
+  await rejects(stop(body, { protocol: 'other' }), /unbound shadow reply/);
+  deepEqual(await stop(), resultHold);
+  const next = f.bytes(), { revision: capturedRevision, rows: [held, capture] } = f.read();
+  const key = turn => [lead.project, lead.lead, task.id, 'judge', turn, reply];
+  const intent = { key: key(evidence.turn), grant: evidence.turn, digest: sha(body), proof: structuredClone(evidence), reply: body, result: resultHold };
+  deepEqual(held, { ...JSON.parse(old).rows[0], revision: 2, hold: 'HOLD', judgments: [intent] });
+  deepEqual([capturedRevision, capture.revision, capture.kind, capture.state, capture.index, capture.span], [2, 2, 'incident', 'unresolved', 0, body]);
+  await recovery(t, f, stop, { old, next, result: resultHold, replay: cached });
+  f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
   t.mock.method(fs, 'fsyncSync', () => { throw Error('observer sync failed'); }, { times: 1 });
   syncBuiltinESMExports();
   try { await rejects(stop(), /observer sync failed/); }
   finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
   await rejects(stop('Changed'), /reply changed/);
   await rejects(stop(body, { grant: 'other' }), /scope unavailable/);
-  for (const [index, original] of evidence.receipts.entries()) {
-    evidence.receipts[index] = sha('rebound');
-    await rejects(stop(), /evidence changed/);
-    evidence.receipts[index] = original;
+  const mutations = Object.keys(evidence.receipts).map(index => [evidence.receipts, index, /evidence changed/]);
+  for (const field of ['config', 'model', 'policy', 'issuer']) mutations.push([evidence, field, /unbound shadow reply/]);
+  for (const [record, field, message] of mutations) {
+    const original = record[field];
+    record[field] = sha('rebound');
+    await rejects(stop(), message);
+    record[field] = original;
   }
-  for (const field of ['config', 'model', 'policy', 'issuer']) {
-    const original = evidence[field];
-    evidence[field] = sha('rebound');
-    await rejects(stop(), /unbound shadow reply/);
-    evidence[field] = original;
-  }
-  put(file, { ...manifest, judge: { model: sha('replacement'), policy } });
+  put(file, { ...manifest, judge: { ...manifest.judge, model: sha('replacement') } });
   await rejects(stop(), /bootstrap digest changed/);
   put(file, manifest);
-  const replacement = f.archive(manifest.policy, { model: sha('new model'), policy });
+  const replacement = f.archive(manifest.policy, { ...manifest.judge, model: sha('new model') });
   await rejects(stop(body, { cut: replacement.cut }), /unbound bootstrap/);
-  const owner = ownerKey(lead), owners = new Map(f.host.owners).set(owner,
-    { ...f.host.owners.get(owner), cut: replacement.cut, history: new Map([[cut, roster]]) });
-  const reopened = { ...f.host, owners };
-  deepEqual(await stop(body, {}, reopened), cached);
-  deepEqual([commits, readFileSync(f.path, 'utf8')], [0, next]);
+  const owner = ownerKey(lead), reopened = { ...f.host, owners: new Map(f.host.owners) };
+  reopened.owners.set(owner, { ...reopened.owners.get(owner), cut: replacement.cut, history: new Map([[cut, roster]]) });
+  deepEqual([await stop(body, {}, reopened), commits, f.bytes()], [cached, 0, next]);
   Object.assign(evidence, replacement.manifest.judge, { config: replacement.cut });
   await rejects(stop(body, { cut: replacement.cut }, reopened), /judge binding changed/);
-  turn = 'second';
+  evidence.turn = 'second';
   deepEqual(await stop(body, { cut: replacement.cut }, reopened), resultHold);
-  deepEqual(f.read().rows[0].judgments.map(item => item.key), [key('first'), key('second')]);
-  deepEqual([commits, f.read().revision, f.read().rows.filter(row => row.kind === 'incident').length], [1, 3, 2]);
-  deepEqual(f.read().rows[0].judgments[0], intent);
+  const { revision, rows } = f.read(), judgments = rows[0].judgments;
+  deepEqual([commits, revision, rows.filter(row => row.kind === 'incident').length, judgments.length], [1, 3, 2, 2]);
+  deepEqual([judgments[0], judgments[1].key], [intent, key('second')]);
 });
