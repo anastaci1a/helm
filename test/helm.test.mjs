@@ -26,6 +26,8 @@ const cases = {
     for (const [now, revision] of [[1799999, undefined], [1800000, 3]])
       equal(await f.bind({ action: question.id, now }).expire(question.id, now), revision);
     deepEqual(read().rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
+    await rejects(f.write(3, { ...task, state: 'reviewed' }), /scope unavailable/);
+    await f.write(3, { ...task, state: 'ready' }); await f.write(4, { ...approval, declaration: task.declaration, result: 'r' }); equal(read().rows[0].state, 'reviewed');
   },
   'frozen action input and concurrent retry': async ({ f, act, intent, native }) => {
     const input = { kind: 'work', settings: { enabled: true } }, approved = structuredClone(input);
@@ -40,8 +42,9 @@ const cases = {
     const receipts = await Promise.all([act(approved), act(approved)]), saved = intent();
     deepEqual([saved.input, saved.receipt, native.runs, receipts], [approved, 'done', 2, ['done', 'done']]);
   },
-  'retry recovers from the authoritative store after cache loss': async ({ f, act, intent, native, read }) => {
+  'retry recovers from the authoritative store after cache loss': async ({ f, act, intent, native, read, t }) => {
     equal(await act(), undefined);
+    await faulted(t, 'rmSync', path => fs.symlinkSync(f.path, path), () => rejects(f.write(2, question), { code: 'EEXIST' }));
     await f.write(2, question);
     native.lookup = async () => 'recovered';
     equal(await act({ kind: 'work' }), 'recovered');
@@ -161,15 +164,16 @@ const checker = import.meta.dirname + '/../.hull/hull.mjs', artifact = 'a'.repea
 const hull = JSON.parse(shell(process.execPath, [checker, 'check', '--base', previous]));
 const landing = { ...task.declaration, ref: 'refs/heads/main', sha: result, checker: hull.checker,
   paths: [...hull.paths, '.hull/score.json'], components: ['helm'], positive: hull.deltas, checks: ['unit'] };
-for (const [name, patch, components = landing.components, accepted = false] of [
+for (const [name, patch, declaration = {}, accepted = false] of [
   ['refuses wrong base tree', { base: { ...hull.base, tree: hull.candidate.tree } }],
   ['refuses wrong candidate tree', { candidate: { ...hull.candidate, tree: hull.base.tree } }],
   ['refuses modified score baseline', { paths: ['.hull/score.json'] }],
   ['refuses missing delta', { deltas: undefined }],
-  ['accepts measured zero delta', { deltas: { helm: { total: 0, production: 0, tests: 0 } } }, [], true],
-  ['refuses empty delta', { deltas: {} }, []],
+  ['accepts measured zero delta', { deltas: { helm: { total: 0, production: 0, tests: 0 } } }, { components: [] }, true],
+  ['refuses empty delta', { deltas: {} }, { components: [] }],
+  ['refuses string paths', {}, { paths: hull.paths.map(path => 'x/' + path + '.bak').join(',') }],
   ['refuses unknown verdict', { verdict: 'unknown' }],
-]) test('Hull ' + name, () => equal(landingEvidence({ ...landing, components }, { ...hull, ...patch }, hull.base.tree, hull.candidate.tree), accepted));
+]) test('Hull ' + name, () => equal(landingEvidence({ ...landing, ...declaration }, { ...hull, ...patch }, hull.base.tree, hull.candidate.tree), accepted));
 const lifecycle = {
   'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
   'moved target requires fresh approval and conditional update': [
@@ -179,6 +183,7 @@ const lifecycle = {
   'candidate must match before Hull': [[{ declaration: { sha: previous }, moveHead: true }]],
   'candidate must match after Hull': [[{ moveHead: true }]],
   'result tree must match actual merge': [[{ result: moved }]],
+  'symbolic result refuses': [[{ result: 'HEAD' }]],
   'same-task approval required to land': [[{ parent: 'task:other' }]],
   'stale gate refuses': [[{ gateSha: previous }]],
   'supplied receipt cannot hide positive growth': [[{ declaration: { positive: {} }, input: { hull: { ...hull, deltas: {} } } }]],
