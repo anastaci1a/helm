@@ -106,7 +106,8 @@ const reset = (now, used, credit) => observe(now, [], [], { used, credit, plan: 
 const reserve = [observe(100), request(), { reason: 'admit', underuse: true }];
 const traces = {
   'fresh window admits and underuse advises': [reserve],
-  'stale, null, future and inconsistent windows refuse': [{ observed_at: 79 }, null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null }]
+  'stale, null, future and inconsistent windows refuse': [{ observed_at: 79 }, null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null },
+    { fresh: false }, { resets_at: 200 }, { used_percent: 101 }, { cycle_started_at: null }, { resets_at: '1000' }]
     .map(patch => [observe(200, [], [], { patch }), request(), { reason: 'unknown-window' }]),
   'reservation and running identity count once': [reserve,
     [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), { reason: 'admit' }]],
@@ -114,7 +115,11 @@ const traces = {
     [observe(100, [], [], { used: 100 }), request(), { reason: 'exhausted' }],
     [reset(100, 100), request(), { reason: 'exhausted' }],
     ...[reset(101, 0), reset(101, 100, 0)].map(input => [input, request(), { reason: 'reset-ineligible' }]),
-    ...['reset-due', 'reset-unconfirmed'].map(reason => [reset(101, 100), request(), { reason }])],
+    ...['reset-due', 'reset-unconfirmed'].map(reason => [reset(101, 100), request(), { reason }]),
+    ...[{ at: 100 }, { account_id: alternate }, { outcome: 'no' }, { cycle: 'other' }, { cycle: 'week' }, {}].map((bad, i) => [{ ...observe(102, [], [], { plan: 101,
+      patch: { cycle: i === 4 ? 'week' : 'week2' } }), resetReceipts: { [account]: { at: 101, account_id: account, outcome: 'reset', cycle: 'week2', ...bad } } },
+      request(), { reason: i < 5 ? 'reset-unconfirmed' : 'plan-missed' }]), [reset(102, 0), request(), { reason: 'plan-missed' }]],
+  'usage below the pace baseline is unknown policy': [[observe(100, [], [], { used: 50, patch: { used_percent: 10 } }), request(), { reason: 'unknown-policy' }]],
   'missed plan does not redeem': [[reset(102, 100), request(), { reason: 'plan-missed' }]],
   'accounts without boundaries hold transfers with unknown time': [
     [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), request('a', codex), { reason: 'unknown-clock', spent: null }]],
