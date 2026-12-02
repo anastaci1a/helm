@@ -570,19 +570,19 @@ test('judge claims off-lock, recovers both interruptions and settles the archive
   deepEqual([f.read().revision, f.read().rows[0].hold, f.read().rows[0].judgments.map(entry => entry.outcome), lookups.length, submissions.length],
     [7, 'HOLD', [value, { unavailable: true }], 3, 1]);
 });
-test('judge timeout retains the worker slot and never accepts late evidence', { timeout: 5000 }, async () => {
+test('judge timeout retains the worker slot and never accepts late evidence', async t => {
   const f = await enrolledFixture(), late = Promise.withResolvers();
   const a = await queueJudge(f, 'first'), b = await queueJudge(f, 'second');
   let calls = 0, signal;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] }); t.mock.method(performance, 'now', Date.now);
   f.host.native = () => ({ lookup(binding, abort) {
-    if (++calls === 1) { signal = abort; return late.promise.then(() => tag(binding, null)); }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1300);
+    if (++calls === 1) { signal = abort; t.mock.timers.tick(1000); return late.promise.then(() => tag(binding, null)); }
+    t.mock.timers.setTime(2000);
     return tag(binding, { config: b.cut, ...b.manifest.judge, complete: true });
   } });
   deepEqual(await a.bind().judge(task.id, a.reply), { unavailable: true });
   deepEqual([signal.aborted, await b.bind().judge(task.id, b.reply), f.read().revision, calls], [true, undefined, 5, 1]);
-  const before = f.bytes();
-  late.resolve();
+  const before = f.bytes(); late.resolve();
   deepEqual([await a.bind().judge(task.id, a.reply), f.bytes(), calls], [{ unavailable: true }, before, 1]);
   deepEqual([await b.bind().judge(task.id, b.reply), f.read().revision, calls], [{ unavailable: true }, 7, 2]);
 });
