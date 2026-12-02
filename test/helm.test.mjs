@@ -42,20 +42,25 @@ const cases = {
     equal(await act({ kind: 'work' }), 'recovered');
     deepEqual([intent().receipt, native.runs, read().rows[1].id], ['recovered', 1, question.id]);
   },
-  'whole-reply capture, scoped references and HOLD': async ({ f, act, candidates, read }) => {
+  'whole-reply capture, scoped references, HOLD and a protected operator hold': async ({ f, act, candidates, read }) => {
     await f.write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
-    for (const [index, hold] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
+    const operator = f.bind({ role: 'operator', subject: 'operator' });
+    for (const [index, hold] of Array(2).fill(['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.']).flat().entries()) {
       const reply = `promise:1 done; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n${hold} A workaround. A failure. We decided.`;
-      const before = read().revision;
+      const before = read().revision, held = index < 4 ? ['HOLD'] : ['protected', 'operator'];
       equal(await f.write(before, task), before + 1);
-      equal(read().rows[0].hold, undefined);
-      deepEqual(await f.stop(reply, reply), { resolved: ['promise:1'], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' });
+      if (index === 4) equal(await operator.hold(before + 1, 'protected'), before + 2);
+      deepEqual([read().rows[0].hold, read().rows[0].holder], index < 4 ? [undefined, undefined] : held);
+      deepEqual(await f.stop(String(index), reply), { resolved: ['promise:1'], hold: held[0], correction: 'Record a disposition for captured candidates.' });
       const captured = read();
-      equal((await f.stop(reply, reply)).correction, null);
+      equal((await f.stop(String(index), reply)).correction, null);
       deepEqual(read(), captured);
       deepEqual(candidates().slice(index * 8).map(row => [row.state, row.span]), [['resolved', reply], ...Array(7).fill(['unresolved', reply])]);
       await rejects(act(), /work held/);
     }
+    const { revision } = read();
+    for (const actor of [{}, { role: 'operator', subject: 'other' }]) await rejects(f.bind(actor).release(revision), /scope unavailable/);
+    deepEqual([await operator.release(revision), read().rows[0].hold], [revision + 1, undefined]);
   },
 };
 const [account, alternate, codex] = ['claude:work', 'claude:personal', 'codex:work'];
@@ -237,12 +242,13 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f,
 };
 test('vendored Hull matches the pinned upstream bytes', () => equal(hash(readFileSync(checker)), '7351b57b9d4aebcc43e45dc16f0c0a9e012a51fa16c94b3a48dc2bc060402449'));
 const roster = sha('offline roster');
-const json = path => JSON.parse(readFileSync(path));
 const put = (path, value) => writeFileSync(path, JSON.stringify(value));
 const identity = path => { const { dev, ino } = lstatSync(path); return [dev, ino]; };
 const ownerKey = actor => JSON.stringify([actor.project, actor.lead]);
 const lead = { project: 'project', lead: 'lead', worker: task.owner, task: task.id, role: 'lead', subject: 'lead' };
 const tag = ({ key, digest, grant }, value) => ({ key, digest, grant, value });
+const faulted = async (t, method, fault, run) => { t.mock.method(fs, method, fault, { times: 1 }); syncBuiltinESMExports();
+  try { return await run(); } finally { t.mock.restoreAll(); syncBuiltinESMExports(); } };
 const resultHold = { resolved: [], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' };
 function fixture(initial = [task]) {
   const root = mkdtempSync(repo + '/state-'), lock = root + '/helm.lock', leases = new Map(), owners = new Map();
@@ -255,7 +261,7 @@ function fixture(initial = [task]) {
     return { manifest, cut, file };
   };
   const bookPath = actor => root + '/book-' + hash(ownerKey(actor)) + '.json';
-  const path = bookPath(lead), bytes = () => readFileSync(path, 'utf8'), read = () => JSON.parse(bytes());
+  const path = bookPath(lead), bytes = () => readFileSync(path, 'utf8'), read = (file = path) => JSON.parse(readFileSync(file));
   const bind = (patch = {}, opener = host) => {
     const token = Symbol();
     leases.set(token, { ...lead, ...patch });
@@ -300,12 +306,6 @@ for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 },
   await prove({ f, act: f.act, candidates: () => read().rows.filter(row => row.kind === 'incident'), read, intent, native, t });
 });
 const otherTask = { ...shadowTask, id: 'task:other' };
-test('O02 strict writer refuses a foreign-parent public approval at revision 1', async t => {
-  const f = await enrolledFixture([shadowTask, otherTask]);
-  const before = f.bytes(), publish = f.host.beforeWrite = t.mock.fn();
-  await rejects(f.write(1, { ...approval, parent: 'task:other' }), /scope unavailable/);
-  deepEqual([f.read().revision, f.bytes(), publish.mock.callCount()], [1, before, 0]);
-});
 test('same-task approval required to admit', async t => {
   const foreign = { ...approval, parent: otherTask.id };
   const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
@@ -328,19 +328,6 @@ test('legacy import refuses an orphan and uncertified evidence before publicatio
     throws(f.read, { code: 'ENOENT' });
   }
 });
-test('all four public task rewrites preserve a protected operator hold', async () => {
-  const f = await enrolledFixture(), operator = { role: 'operator', subject: 'operator' };
-  equal(await f.bind(operator).hold(1, 'protected'), 2);
-  for (const [n, body] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
-    const before = f.read().revision;
-    equal(await f.write(before, task), before + 1);
-    deepEqual(await f.stop(String(n), body), { ...resultHold, hold: 'protected' });
-    deepEqual([(await f.bind().read(task.id)).hold, (await f.bind().read(task.id)).holder], ['protected', operator.subject]);
-  }
-  const { revision } = f.read();
-  for (const actor of [{}, { ...operator, subject: 'other' }]) await rejects(f.bind(actor).release(revision), /scope unavailable/);
-  deepEqual([await f.bind(operator).release(revision), (await f.bind().read(task.id)).hold], [revision + 1, undefined]);
-});
 test('caller, grant and scoped native receipt precede lookup and cached results', async () => {
   const f = fixture(), a = f.act, input = { kind: 'work' }, action = 'work';
   const b = { lead: 'other', subject: 'other', worker: 'second' }, project = { project: 'other-project', cwd: repo + '/clone' };
@@ -362,11 +349,12 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   equal(await f.bind(other).read(question.id), undefined);
   await f.write(0, { ...shadowTask, owner: other.worker }, other);
   const saved = f.bytes();
-  await rejects(f.write(f.read().revision, { ...question, parent: otherTask.id }, worker), /scope unavailable/);
+  for (const [row, patch] of [[{ ...question, parent: otherTask.id }, worker], [{ ...approval, parent: otherTask.id }], [task, worker], [{ ...task, id: 'task:2' }],
+    [{ ...task, owner: 'other' }], [{ ...task, parent: task.id }], [{ ...question, owner: 'other' }]]) await rejects(f.write(f.read().revision, row, patch), /scope unavailable/);
   await rejects(f.write(f.read().revision, { ...approval, declaration: task.declaration }, worker), /bound signer/);
   await rejects(a(input, action, { ...worker, operation: 'retire' }), /scope unavailable/);
   await f.check(observe(100), null, { ...b, role: 'scheduler' });
-  const foreignBook = json(otherPath), registered = f.host.owners.get(ownerKey(lead));
+  const foreignBook = f.read(otherPath), registered = f.host.owners.get(ownerKey(lead));
   for (const cwd of ['linked-a', 'linked-b'].map(name => repo + '/' + name)) {
     git('worktree', 'add', '-q', '--detach', cwd);
     equal(git('-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'), repo + '/.git');
@@ -376,7 +364,7 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   }
   const duplicate = new Map(f.host.owners).set(ownerKey({ ...lead, ...project }), registered);
   throws(() => f.bind({}, { ...f.host, owners: duplicate }), /ambiguous project registration/);
-  deepEqual([runs.length, lookups.length, f.bytes(), json(otherPath)], [1, 0, saved, foreignBook]);
+  deepEqual([runs.length, lookups.length, f.bytes(), f.read(otherPath)], [1, 0, saved, foreignBook]);
   equal(await a(input, action, b), 'other receipt');
   await f.enroll([task], 1, { ...lead, ...project });
   equal(await a(input, action, project), 'other receipt');
@@ -396,7 +384,7 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   equal(await a(input, action, replay), 'scoped receipt');
   first.revoke();
   for (const retry of [() => first.read(question.id), () => first.act(task.id, action, input)]) await rejects(retry, /scope unavailable/);
-  deepEqual([f.read().revision, json(otherPath).revision, runs.length, lookups.length, f.bytes()], [4, 4, ...counts, settled]);
+  deepEqual([f.read().revision, f.read(otherPath).revision, runs.length, lookups.length, f.bytes()], [4, 4, ...counts, settled]);
   fs.linkSync(f.path, f.path + '.alias');
   await rejects(f.bind().read(task.id), /unverified file/);
   fs.unlinkSync(f.path + '.alias');
@@ -507,20 +495,12 @@ test('shadow Stop commits checked capture and intent once', async t => {
   deepEqual([capturedRevision, capture.revision, capture.kind, capture.state, capture.index, capture.span], [2, 2, 'incident', 'unresolved', 0, body]);
   await recovery(t, f, stop, { old, next, result: resultHold, replay: cached });
   f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
-  t.mock.method(fs, 'fsyncSync', () => { throw Error('observer sync failed'); }, { times: 1 });
-  syncBuiltinESMExports();
-  try { await rejects(stop(), /observer sync failed/); }
-  finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  await faulted(t, 'fsyncSync', () => { throw Error('observer sync failed'); }, () => rejects(stop(), /observer sync failed/));
   await rejects(stop('Changed'), /reply changed/);
   await rejects(stop(body, { grant: 'other' }), /scope unavailable/);
-  const mutations = Object.keys(evidence.receipts).map(index => [evidence.receipts, index, /evidence changed/]);
-  for (const field of ['config', 'model', 'policy', 'issuer']) mutations.push([evidence, field, /unbound shadow reply/]);
-  for (const [record, field, message] of mutations) {
-    const original = record[field];
-    record[field] = sha('rebound');
-    await rejects(stop(), message);
-    record[field] = original;
-  }
+  for (const [record, field, message] of [...Object.keys(evidence.receipts).map(index => [evidence.receipts, index, /evidence changed/]),
+    ...['config', 'model', 'policy', 'issuer'].map(field => [evidence, field, /unbound shadow reply/])]) {
+    const original = record[field]; record[field] = sha('rebound'); await rejects(stop(), message); record[field] = original; }
   put(file, { ...manifest, judge: { ...manifest.judge, model: sha('replacement') } });
   await rejects(stop(), /bootstrap digest changed/);
   put(file, manifest);
