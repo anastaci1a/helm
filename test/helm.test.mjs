@@ -50,7 +50,7 @@ const cases = {
       const before = read().revision, held = index < 4 ? ['HOLD'] : ['protected', 'operator'];
       equal(await f.write(before, task), before + 1);
       if (index === 4) equal(await operator.hold(before + 1, 'protected'), before + 2);
-      deepEqual([read().rows[0].hold, read().rows[0].holder], index < 4 ? [undefined, undefined] : held);
+      deepEqual([read().rows[0].hold, (await f.bind().read(task.id)).holder], index < 4 ? [undefined, undefined] : held);
       deepEqual(await f.stop(String(index), reply), { resolved: ['promise:1'], hold: held[0], correction: 'Record a disposition for captured candidates.' });
       const captured = read();
       equal((await f.stop(String(index), reply)).correction, null);
@@ -309,7 +309,7 @@ const otherTask = { ...shadowTask, id: 'task:other' };
 test('same-task approval required to admit', async t => {
   const foreign = { ...approval, parent: otherTask.id };
   const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
-  equal(await original.write(1, foreign, { task: otherTask.id }), 2);
+  deepEqual([await original.write(1, foreign).catch(error => error.message), await original.write(1, foreign, { task: otherTask.id })], ['scope unavailable', 2]);
   const certified = original.read();
   await f.enroll(certified.rows, certified.revision);
   deepEqual(f.read(), certified);
