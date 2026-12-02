@@ -127,7 +127,7 @@ const traces = {
     ['running'], [idle(141, 100), null, { incidents: [], stop: 'exhausted' }]],
   'active turn is not a stall': [reserve,
     [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), null, { incidents: [] }]],
-  'one incident per stall': [reserve, ...[140, 141].map(now => [idle(now), null, { incidents: [['stall', 120]] }])],
+  'one incident per stall': [reserve, [idle(139), null, { incidents: [] }], ...[140, 141].map(now => [idle(now), null, { incidents: [['stall', 120]] }])],
 };
 for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ f, read, candidates }) => {
   await f.write(1, approval);
@@ -178,9 +178,8 @@ const lifecycle = {
   'supplied receipt cannot hide changed paths': [[{ declaration: { paths: [] }, input: { hull: { ...hull, paths: [] } } }]],
   'label and commit note alone refuse': [[{ input: { review: undefined, label: 'approved', note: 'Hull-New: helm allow' } }]],
   'interrupted landing stays unknown until receipt and target agree': [
-    [{ lost: true }, null, 1], [{}, null, 1],
-    [{ recover: true, observed: previous }, null, 1],
-    [{ recover: true }, result, 1, 'landed']],
+    [{ lost: true }, null, 1], [{ action: 'second' }, null, 1], [{}, null, 1],
+    [{ recover: true, observed: previous }, null, 1], [{ recover: true }, result, 1, 'landed']],
   'no-code close requires reviewed artifact hash': [undefined, hull.checker, artifact]
     .map(hash => [{ input: { kind: 'close', artifact: hash } }, ...(hash === artifact ? [artifact, 0, 'closed'] : [])]),
   'unknown retirement stop keeps files': [[{ input: { kind: 'retire' }, stop: 'unknown' }]],
@@ -352,7 +351,7 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   for (const [row, patch] of [[{ ...question, parent: otherTask.id }, worker], [{ ...approval, parent: otherTask.id }], [task, worker], [{ ...task, id: 'task:2' }],
     [{ ...task, owner: 'other' }], [{ ...task, parent: task.id }], [{ ...question, owner: 'other' }]]) await rejects(f.write(f.read().revision, row, patch), /scope unavailable/);
   await rejects(f.write(f.read().revision, { ...approval, declaration: task.declaration }, worker), /bound signer/);
-  await rejects(a(input, action, { ...worker, operation: 'retire' }), /scope unavailable/);
+  await rejects(a({ kind: 'retire' }, 'retire', worker), /scope unavailable/);
   await f.check(observe(100), null, { ...b, role: 'scheduler' });
   const foreignBook = f.read(otherPath), registered = f.host.owners.get(ownerKey(lead));
   for (const cwd of ['linked-a', 'linked-b'].map(name => repo + '/' + name)) {
@@ -379,7 +378,7 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   equal(await a(input, action, replay), 'scoped receipt');
   const settled = f.bytes(), counts = [runs.length, lookups.length];
   for (const patch of [{ ...replay, issuer: 'other' }, { turn: 'other' }, { operation: 'land' }, { grant: 'other' },
-    { legacy: 'old' }, worker, { ...b, ...replay }, { task: otherTask.id }, { cwd: '/' }])
+    { legacy: 'old' }, worker, { ...b, ...replay }, { task: otherTask.id }, { cwd: '/' }, { action: 'other' }])
     await rejects(a(input, action, patch), /scope unavailable/);
   equal(await a(input, action, replay), 'scoped receipt');
   first.revoke();
@@ -545,7 +544,7 @@ test('judge claims off-lock, recovers both interruptions and settles the archive
   const replay = a.bind({}, rotated), observed = await replay.judge(task.id, a.reply), before = f.bytes();
   deepEqual([observed, receipt.complete, lookups, submissions], [value, true, [expected, expected], [[expected, { reply: a.body, proof: a.evidence }]]]);
   deepEqual([await replay.judge(task.id, a.reply), f.bytes()], [value, before]);
-  await rejects(a.bind({ grant: 'rebound' }, rotated).judge(task.id, a.reply), /scope unavailable/);
+  for (const patch of [{ grant: 'rebound' }, { operation: 'act' }]) await rejects(a.bind(patch, rotated).judge(task.id, a.reply), /scope unavailable/);
   replay.revoke(); await rejects(replay.judge(task.id, a.reply), /scope unavailable/);
   deepEqual(await b.bind().judge(task.id, b.reply), { unavailable: true });
   deepEqual([f.read().revision, f.read().rows[0].hold, f.read().rows[0].judgments.map(entry => entry.outcome), lookups.length, submissions.length],

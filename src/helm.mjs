@@ -99,7 +99,7 @@ function runtime(owned, { state, events, now }, prior) {
 }
 const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
-const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
+const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id &&
   decision.state === 'approved' && same(decision.declaration, task.declaration);
 function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets, records) {
   const { declaration } = task;
@@ -356,7 +356,7 @@ function importBook(legacy, owner, registration, judgeAt) {
       requireThat(row.kind === 'task' && text(row.owner) && text(grant) && (entry.grant === undefined || entry.grant === grant) &&
         entry.claim === undefined && entry.outcome === undefined && [turn, replyId].every(text) && same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
         typeof reply === 'string' && digest(reply) === replyHash &&
-        checkedEvidence(proof, { project, lead, task, issuer: row.owner, ...judgeAt(config) }, replyHash), 'unverified legacy judgment');
+        checkedEvidence(proof, judgeBinding({ project, lead, task, turn, cut: config }, replyId, row.owner, judgeAt(config)), replyHash), 'unverified legacy judgment');
       held ||= (pins.get(turn) ?? config) !== config;
       pins.set(turn, config);
       return { ...entry, grant };
@@ -503,11 +503,11 @@ export function helm(host, credential) {
     judge: async (id, replyId) => {
       let release, work = Promise.resolve();
       const step = (finish, reader) => edit('judge', [id, replyId], async ([id, replyId], { rows, save }, actor, live, { rosterAt, judgeAt }) => {
-        requireThat(id === actor.task && actor.operation === 'judge' && actor.issuer === actor.worker &&
+        requireThat(actor.operation === 'judge' && actor.issuer === actor.worker &&
           text(actor.grant) && sha256(actor.roster) && actor.roster === rosterAt(actor.cut));
         const task = rows.get(id), key = [...scopeOf(actor), 'judge', actor.turn, replyId];
         const intent = task?.judgments?.find(item => same(item.key, key));
-        requireThat(intent?.grant === actor.grant && same(actor.reply, [replyId, intent.digest]) && digest(intent.reply) === intent.digest &&
+        requireThat(intent?.grant === actor.grant && same(actor.reply, [replyId, intent.digest]) &&
           checkedEvidence(intent.proof, judgeBinding(actor, replyId, actor.issuer, judgeAt(actor.cut)), intent.digest));
         const { reply, proof, grant, claim, outcome } = intent, binding = { key, digest: digest([key, reply, proof, grant], canonical), grant };
         requireThat((claim === undefined || claim === binding.digest) && (!finish || claim === finish.claim && same(actor, reader)));
