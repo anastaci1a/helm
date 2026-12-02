@@ -15,9 +15,14 @@ const cases = {
   'record revision, frozen declaration and question expiry': async ({ f, read }) => {
     await rejects(f.write(0, { ...task, hold: 'stale' }), /revision conflict/);
     await rejects(f.write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
+    for (const id of ['x', 'question:1 x', 'question:' + 'a'.repeat(120), 'promise:1']) await rejects(f.write(1, { ...question, id }), /invalid record identity/);
     for (const deadline of ['tomorrow', Infinity, NaN, 1800001])
       await rejects(f.write(1, { ...question, deadline }), deadline === 1800001 ? /needs a reason/ : /finite timestamp/);
+    const writer = f.bind({ approval: sha([1, question]) }); f.host.beforeWrite = writer.revoke;
+    await rejects(writer.write(1, question), /scope unavailable/); f.host.beforeWrite = undefined;
     await f.write(1, question);
+    for (const [action, at, now] of [['question:2', 1800000, 1800000], [question.id, Infinity, Infinity], [question.id, 1, 1800000]])
+      await rejects(f.bind({ action, now: at }).expire(question.id, now), /scope unavailable/);
     for (const [now, revision] of [[1799999, undefined], [1800000, 3]])
       equal(await f.bind({ action: question.id, now }).expire(question.id, now), revision);
     deepEqual(read().rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
@@ -45,6 +50,8 @@ const cases = {
   'whole-reply capture, scoped references, HOLD and a protected operator hold': async ({ f, act, candidates, read }) => {
     await f.write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
     const operator = f.bind({ role: 'operator', subject: 'operator' });
+    for (const [actor, verb] of [[{ role: 'operator', subject: '' }, 'hold'], [{ subject: 'other' }, 'read'], [{ role: 'worker' }, 'read']])
+      await rejects(f.bind(actor)[verb](...(verb === 'hold' ? [read().revision, 'protected'] : [task.id])), /scope unavailable/);
     for (const [index, hold] of Array(2).fill(['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.']).flat().entries()) {
       const reply = `promise:1 done; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n${hold} A workaround. A failure. We decided.`;
       const before = read().revision, held = index < 4 ? ['HOLD'] : ['protected', 'operator'];
@@ -350,9 +357,12 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   const saved = f.bytes();
   for (const [row, patch] of [[{ ...question, parent: otherTask.id }, worker], [{ ...approval, parent: otherTask.id }], [task, worker], [{ ...task, id: 'task:2' }],
     [{ ...task, owner: 'other' }], [{ ...task, parent: task.id }], [{ ...question, owner: 'other' }]]) await rejects(f.write(f.read().revision, row, patch), /scope unavailable/);
-  await rejects(f.write(f.read().revision, { ...approval, declaration: task.declaration }, worker), /bound signer/);
+  for (const [row, patch] of [[{ ...approval, declaration: task.declaration }, worker], [approval], [{ ...approval, declaration: task.declaration }, { approval: 'x' }],
+    [question, { role: 'reviewer' }]]) await rejects(f.write(f.read().revision, row, patch), /bound signer/);
   await rejects(a({ kind: 'retire' }, 'retire', worker), /scope unavailable/);
   await f.check(observe(100), null, { ...b, role: 'scheduler' });
+  for (const patch of [{ role: 'scheduler' }, { observation: 'x' }]) await rejects(f.check(observe(100), request(), patch), /scope unavailable/);
+  await rejects(f.bind({ observation: sha(null) }, { ...f.host, observe: () => observe(100) }).check(question.id, null), /scope unavailable/);
   const foreignBook = f.read(otherPath), registered = f.host.owners.get(ownerKey(lead));
   for (const cwd of ['linked-a', 'linked-b'].map(name => repo + '/' + name)) {
     git('worktree', 'add', '-q', '--detach', cwd);
