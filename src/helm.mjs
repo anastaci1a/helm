@@ -99,7 +99,7 @@ function runtime(owned, { state, events, now }, prior) {
 }
 const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
-const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id &&
+const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
   decision.state === 'approved' && same(decision.declaration, task.declaration);
 function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, remaining, windows, resets, records) {
   const { declaration } = task;
