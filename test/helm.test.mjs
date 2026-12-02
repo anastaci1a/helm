@@ -571,20 +571,20 @@ test('judge claims off-lock, recovers both interruptions and settles the archive
     [7, 'HOLD', [value, { unavailable: true }], 3, 1]);
 });
 test('judge timeout retains the worker slot and never accepts late evidence', async t => {
-  const f = await enrolledFixture(), late = Promise.withResolvers();
-  const a = await queueJudge(f, 'first'), b = await queueJudge(f, 'second');
-  let calls = 0, signal;
+  const f = await enrolledFixture(), late = Promise.withResolvers(), signals = [];
+  const a = await queueJudge(f, 'first'), b = await queueJudge(f, 'second'), c = await queueJudge(f, 'third');
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] }); t.mock.method(performance, 'now', Date.now);
   f.host.native = () => ({ lookup(binding, abort) {
-    if (++calls === 1) { signal = abort; t.mock.timers.tick(1000); return late.promise.then(() => tag(binding, null)); }
-    t.mock.timers.setTime(2000);
+    if (signals.push(abort) === 1) { t.mock.timers.tick(1000); return late.promise.then(() => tag(binding, null)); }
+    t.mock.timers.setTime(Date.now() + (signals.length === 2 ? 1000 : 1001));
     return tag(binding, { config: b.cut, ...b.manifest.judge, complete: true });
   } });
   deepEqual(await a.bind().judge(task.id, a.reply), { unavailable: true });
-  deepEqual([signal.aborted, await b.bind().judge(task.id, b.reply), f.read().revision, calls], [true, undefined, 5, 1]);
+  deepEqual([signals[0].aborted, await b.bind().judge(task.id, b.reply), f.read().revision, signals.length], [true, undefined, 6, 1]);
   const before = f.bytes(); late.resolve();
-  deepEqual([await a.bind().judge(task.id, a.reply), f.bytes(), calls], [{ unavailable: true }, before, 1]);
-  deepEqual([await b.bind().judge(task.id, b.reply), f.read().revision, calls], [{ unavailable: true }, 7, 2]);
+  deepEqual([await a.bind().judge(task.id, a.reply), f.bytes(), signals.length], [{ unavailable: true }, before, 1]);
+  for (const [entry, revision, aborted] of [[b, 8, [true, false]], [c, 10, [true, false, false]]])
+    deepEqual([await entry.bind().judge(task.id, entry.reply), f.read().revision, signals.map(signal => signal.aborted)], [{ unavailable: true }, revision, aborted]);
 });
 test('judge captures a synchronous receipt before provider microtask reuse', async t => {
   const f = await enrolledFixture(), a = await queueJudge(f, 'first');
