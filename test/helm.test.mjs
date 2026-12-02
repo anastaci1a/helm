@@ -282,10 +282,10 @@ function fixture(initial = [task]) {
   }).check(patch.task ?? lead.task, request);
   return { host, archive, enroll, offline, reopen, read, bytes, path, bookPath, bind, write, act, stop, check };
 }
+const enrolledFixture = async (rows, revision) => { const f = fixture(rows); await f.enroll(rows, revision); return f; };
 for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
   const f = fixture([Object.hasOwn(traces, name) ? shadowTask : task]);
-  const view = ({ approver, ...row }) => row;
-  const read = () => { const book = f.read(); return { ...book, rows: book.rows.map(view) }; };
+  const read = ({ rows, ...book } = f.read()) => ({ ...book, rows: rows.map(({ approver, ...row }) => row) });
   const intent = (id = 'action') => f.read().rows[0].actions.find(action => action.id === id);
   const native = { runs: 0, lookup: () => undefined, async run(id, input) {
     const saved = intent(id);
@@ -301,23 +301,20 @@ for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 },
 });
 const otherTask = { ...shadowTask, id: 'task:other' };
 test('O02 strict writer refuses a foreign-parent public approval at revision 1', async t => {
-  const f = fixture([shadowTask, otherTask]);
-  await f.enroll();
+  const f = await enrolledFixture([shadowTask, otherTask]);
   const before = f.bytes(), publish = f.host.beforeWrite = t.mock.fn();
   await rejects(f.write(1, { ...approval, parent: 'task:other' }), /scope unavailable/);
   deepEqual([f.read().revision, f.bytes(), publish.mock.callCount()], [1, before, 0]);
 });
 test('same-task approval required to admit', async t => {
   const foreign = { ...approval, parent: otherTask.id };
-  const original = fixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
-  await original.enroll();
+  const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
   equal(await original.write(1, foreign, { task: otherTask.id }), 2);
   const certified = original.read();
   await f.enroll(certified.rows, certified.revision);
   deepEqual(f.read(), certified);
   const b = f.bind({ task: otherTask.id }), signed = { ...foreign, revision: 2, approver: lead.subject };
-  deepEqual(await b.read(approval.id), signed);
-  equal(await f.bind().read(approval.id), undefined);
+  deepEqual([await b.read(approval.id), await f.bind().read(approval.id)], [signed, undefined]);
   const native = f.host.native = t.mock.fn();
   const result = await f.check(observe(100), request());
   deepEqual([result.reason, result.owned, native.mock.callCount()], ['scope', {}, 0]);
@@ -332,8 +329,7 @@ test('legacy import refuses an orphan and uncertified evidence before publicatio
   }
 });
 test('all four public task rewrites preserve a protected operator hold', async () => {
-  const f = fixture(), operator = { role: 'operator', subject: 'operator' };
-  await f.enroll();
+  const f = await enrolledFixture(), operator = { role: 'operator', subject: 'operator' };
   equal(await f.bind(operator).hold(1, 'protected'), 2);
   for (const [n, body] of ['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.', 'Operator HOLD: do not deploy.'].entries()) {
     const before = f.read().revision;
@@ -343,15 +339,13 @@ test('all four public task rewrites preserve a protected operator hold', async (
   }
   const { revision } = f.read();
   for (const actor of [{}, { ...operator, subject: 'other' }]) await rejects(f.bind(actor).release(revision), /scope unavailable/);
-  equal(await f.bind(operator).release(revision), revision + 1);
-  equal((await f.bind().read(task.id)).hold, undefined);
+  deepEqual([await f.bind(operator).release(revision), (await f.bind().read(task.id)).hold], [revision + 1, undefined]);
 });
 test('caller, grant and scoped native receipt precede lookup and cached results', async () => {
   const f = fixture(), a = f.act, input = { kind: 'work' }, action = 'work';
   const b = { lead: 'other', subject: 'other', worker: 'second' }, project = { project: 'other-project', cwd: repo + '/clone' };
   git('clone', '-q', '--no-hardlinks', '--no-checkout', repo, project.cwd);
-  const replay = { role: 'replay', subject: 'scheduler', issuer: lead.subject };
-  const worker = { role: 'worker', subject: task.owner };
+  const replay = { role: 'replay', subject: 'scheduler', issuer: lead.subject }, worker = { role: 'worker', subject: task.owner };
   const runs = [], lookups = [];
   let lookup = () => undefined;
   f.host.native = () => ({
@@ -388,10 +382,8 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
   equal(await a(input, action, project), 'other receipt');
   deepEqual(runs.map(run => run.key), [lead, other, { ...lead, ...project }].map(actor =>
     [actor.project, actor.lead, task.id, 'act', action]));
-  lookup = () => tag(runs[1], 'foreign receipt');
-  equal(await a(input, action), undefined);
-  lookup = binding => tag({ ...binding, key: [...binding.key, 'step'] }, 'wrong step');
-  equal(await a(input, action), undefined);
+  for (lookup of [() => tag(runs[1], 'foreign receipt'), binding => tag({ ...binding, key: [...binding.key, 'step'] }, 'wrong step')])
+    equal(await a(input, action), undefined);
   lookup = binding => tag(binding, null);
   f.host.permits = () => false;
   await rejects(a(input, action), /scope unavailable/);
@@ -422,8 +414,7 @@ test('legacy action uses only a certified original namespace', async () => {
   deepEqual([lookups, f.bytes()], [[], before]);
   equal(await f.act(input, 'old', { legacy: grant.at(-1) }), 'recovered');
   deepEqual([lookups[0].grant, f.read().revision], [grant, 9]);
-  const held = fixture();
-  await held.enroll([{ ...task, actions: [old] }], 8);
+  const held = await enrolledFixture([{ ...task, actions: [old] }], 8);
   held.host.native = () => { throw Error('unknown old namespace reached native'); };
   equal(await held.act(input, 'old'), undefined);
   deepEqual(held.read().rows[0].actions, [{ ...old, grant: null }]);
@@ -499,7 +490,6 @@ for (const mixed of [false, true]) test(mixed ? 'mixed archived configurations h
   }
   throws(f.read, { code: 'ENOENT' });
 });
-const enrolledFixture = async () => { const f = fixture(); await f.enroll(); return f; };
 test('shadow Stop commits checked capture and intent once', async t => {
   const f = await enrolledFixture();
   const old = f.bytes(), { body, reply, cut, manifest, file, evidence, stop } = checkedStop(f, f.read().rows[0]);
@@ -572,9 +562,8 @@ test('judge claims off-lock, recovers both interruptions and settles the archive
   equal(await b.bind().judge(task.id, b.reply), undefined);
   proceed.resolve(); await rejects(active, /worker lost at write/);
   f.host.beforeWrite = () => { receipt.complete = true; };
-  const replay = a.bind({}, rotated);
-  deepEqual([await replay.judge(task.id, a.reply), receipt.complete, lookups, submissions], [value, true, [expected, expected], [[expected, { reply: a.body, proof: a.evidence }]]]);
-  const before = f.bytes();
+  const replay = a.bind({}, rotated), observed = await replay.judge(task.id, a.reply), before = f.bytes();
+  deepEqual([observed, receipt.complete, lookups, submissions], [value, true, [expected, expected], [[expected, { reply: a.body, proof: a.evidence }]]]);
   deepEqual([await replay.judge(task.id, a.reply), f.bytes()], [value, before]);
   await rejects(a.bind({ grant: 'rebound' }, rotated).judge(task.id, a.reply), /scope unavailable/);
   replay.revoke(); await rejects(replay.judge(task.id, a.reply), /scope unavailable/);
@@ -597,4 +586,15 @@ test('judge timeout retains the worker slot and never accepts late evidence', { 
   late.resolve();
   deepEqual([await a.bind().judge(task.id, a.reply), f.bytes(), calls], [{ unavailable: true }, before, 1]);
   deepEqual([await b.bind().judge(task.id, b.reply), f.read().revision, calls], [{ unavailable: true }, 7, 2]);
+});
+test('judge captures a synchronous receipt before provider microtask reuse', async t => {
+  const f = await enrolledFixture(), a = await queueJudge(f, 'first');
+  const verdict = { config: a.cut, ...a.manifest.judge, complete: true }, value = { ...verdict };
+  const lookup = t.mock.fn(binding => { queueMicrotask(() => value.complete = false); return tag(binding, value); });
+  const submitOnce = t.mock.fn(), cut = f.host.cut = t.mock.fn();
+  f.host.native = () => ({ lookup, submitOnce });
+  const reader = a.bind(), result = await reader.judge(task.id, a.reply), bytes = f.bytes(), { revision, rows: [row] } = f.read();
+  deepEqual([result, row.judgments[0].outcome, await reader.judge(task.id, a.reply)], [verdict, verdict, verdict]);
+  deepEqual([revision, row.hold, f.bytes(), value.complete, lookup.mock.callCount(), submitOnce.mock.callCount(),
+    cut.mock.calls.map(call => call.arguments[1])], [4, 'HOLD', bytes, false, 1, 0, [...order, ...order]]);
 });

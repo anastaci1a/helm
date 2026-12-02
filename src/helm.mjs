@@ -525,13 +525,13 @@ export function helm(host, credential) {
         work = (async () => {
           await live();
           const bridge = timely() && host.native(structuredClone(actor));
-          const snapshot = receipt => receipt?.value === null || plain(receipt?.value) ? structuredClone(receipt) : undefined;
-          const receive = async (method, ...args) =>
-            timely() ? nativeValue(snapshot(await bridge[method](...args, signal)), binding) : undefined;
-          let value = await receive('lookup', structuredClone(binding));
+          const call = (method, ...args) => timely() ? bridge[method](...args, signal) : undefined;
+          const snapshot = receipt => receipt?.value === null || plain(receipt?.value) ? nativeValue(structuredClone(receipt), binding) : undefined;
+          const receive = async receipt => snapshot(typeof receipt?.then === 'function' ? await receipt : receipt);
+          let value = await receive(call('lookup', structuredClone(binding)));
           if (value === null && timely() && await host.permits(binding.grant, [...binding.key], binding.digest)) {
             await live();
-            value = await receive('submitOnce', structuredClone(binding), structuredClone({ reply, proof }));
+            value = await receive(call('submitOnce', structuredClone(binding), structuredClone({ reply, proof })));
           }
           return fields(value, { config, model, policy, complete: value => typeof value === 'boolean' }) && timely() ? value : unavailable;
         })().catch(() => unavailable);
