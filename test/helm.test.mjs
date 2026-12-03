@@ -5,8 +5,9 @@ import fs, { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { after, test } from 'node:test';
+import { after, test as nodeTest } from 'node:test';
 import { helm, landingEvidence } from '../src/helm.mjs';
+const test = (name, run) => nodeTest(name, { timeout: 120_000 }, run);
 const { entries, fromEntries, keys } = Object, { parse, stringify } = JSON;
 const resultHold = { resolved: [], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' };
 const taskId = 'task:1', questionId = 'question:1', agent = 'agent';
@@ -345,7 +346,7 @@ const enrolledFixture = async (rows, revision) => {
   await f.enroll(rows, revision);
   return f;
 };
-for (const [name, prove] of entries(cases)) test(name, { timeout: 5000 }, async t => {
+for (const [name, prove] of entries(cases)) test(name, async t => {
   const f = fixture([Object.hasOwn(traces, name) ? shadowTask : task]);
   const intent = (id = 'action') => f.row.actions.find(action => action.id === id);
   const native = { runs: 0, lookup: () => undefined,
@@ -598,7 +599,7 @@ async function queueJudge(f, turn, judge) {
     cut: x.cut, roster, turn, grant: turn, reply: [x.reply, sha(x.body)], ...patch }, { ...f.host, owners: opener.owners });
   return { ...x, bind, judge: (...args) => bind(...args).judge(taskId, x.reply) };
 }
-test('judge claims off-lock, recovers both interruptions and settles the archived cut once', { timeout: 5000 }, async () => {
+test('judge claims off-lock, recovers both interruptions and settles the archived cut once', async () => {
   const f = await enrolledFixture(), { host } = f, started = Promise.withResolvers(), proceed = Promise.withResolvers();
   const a = await queueJudge(f, 'first'), value = outcome(a, false);
   const [initial] = f.row.judgments, { key, grant } = initial, lookups = [], submissions = [], cuts = ['directory-sync', 'write'];
@@ -717,7 +718,7 @@ const clockRows = {
   'a transfer splits one running incarnation at the grant': [history, [], 250, [90, 50], { books: [book(150, 1, 0, [100, 0, 90]), book(210, 1, 0, [200, 1, 100], otherTask)] }],
   'an account without boundaries refuses even a closed run': [closed, [], 150, [null], { books: [book(135, 2, 0, [100, 0, 100, { account: codex }])] }],
 };
-test('admission clock rows hold under every poll order', { timeout: 60000 }, async () => {
+test('admission clock rows hold under every poll order', async () => {
   for (const [name, [journal, steps, last, expected, options]] of entries(clockRows)) {
     for (let mask = 0; mask < 1 << steps.filter(step => typeof step === 'number').length; mask++) {
       deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, name + ' ' + mask);

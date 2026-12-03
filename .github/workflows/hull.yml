@@ -10,14 +10,13 @@ jobs:
         with: { fetch-depth: 0, persist-credentials: false }
       - uses: actions/setup-node@v6
         with: { node-version: '22', package-manager-cache: false }
-      - name: Check structure and docs
-        env:
+      - env:
           HULL_REVIEW_KEY: ${{ vars.HULL_REVIEW_KEY }}
-          HULL_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
           HULL_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          base="$HULL_BASE"
-          if [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
-            base=$(git merge-base HEAD "refs/remotes/origin/$HULL_DEFAULT_BRANCH"); fi
-          npm install --prefix "$RUNNER_TEMP/hull" --no-save --package-lock=false --ignore-scripts marked@15.0.12 web-tree-sitter@0.27.2 yaml@2.8.2 prettier@3.10.1 @lumis-sh/wasm-javascript@0.26.6 @lumis-sh/wasm-bash@0.26.8 @lumis-sh/wasm-kotlin@0.26.7 @lumis-sh/wasm-python@0.26.7 @lumis-sh/wasm-toml@0.26.4 @lumis-sh/wasm-gitignore@0.26.4
-          NODE_PATH="$RUNNER_TEMP/hull/node_modules" node .hull/hull.mjs check --base "$base"
+          [[ "$base" != 0000000000000000000000000000000000000000 ]] || base=$(git merge-base HEAD "refs/remotes/origin/$HULL_DEFAULT_BRANCH")
+          npm install --prefix "$RUNNER_TEMP/hull" --no-save --package-lock=false --ignore-scripts marked@15.0.12 web-tree-sitter@0.27.2 yaml@2.8.2 prettier@3.10.1 @lumis-sh/wasm-{javascript@0.26.6,bash@0.26.8,kotlin@0.26.7,python@0.26.7,toml@0.26.4,gitignore@0.26.4}
+          export NODE_PATH="$RUNNER_TEMP/hull/node_modules"
+          (exit "$(timeout 240 bash -c 'exec > >(trap "" TERM; read s; echo ${s:-137}; kill -KILL 0); trap "echo 124; exit" TERM; node --test --test-force-exit >&3 3>&- & wait $!; echo $?')") 3>&1
+          node .hull/hull.mjs check --base "$base"
