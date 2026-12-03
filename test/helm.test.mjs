@@ -115,6 +115,7 @@ const traces = {
   'reservation and running identity count once': [reserve,
     [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), 'admit']],
   'A-F2 a running incumbent needs a price and its fractional rate counts': [[observe(110, runA, history), request('b'), 'unknown-policy'],
+    [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), 'unknown-policy'],
     ...[720, 720.5].map(rate => [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100, rate }] }, request('b'),
       'pacing'])],
   'a rebuilt log past a grant cut refuses': [[observe(115, stopped, [...history, stop('a', 114)]), request('b'), 'admit'],
@@ -640,31 +641,64 @@ const claim = (at, after, remaining, extra) => ({ account, at, after, remaining,
 const book = (at, cursor, completed, owned, row = shadowTask, size = 100) => ({ ...row, declaration: { ...row.declaration, size },
   shadow: { at, cursor, completed, owned: { a: owned } } });
 const clockRows = {
-  'A-F1 restart spend is poll-invariant': [[a1, a2, start('a', 130)], [[100, 'a', 0], 125, 135, 150], 150, [30, 0]],
-  'C-F1 handoff keeps the former owner interval': [[a1, stop('a', 200), start('a', 220)], [[100, 'a', 0], 205, [210, 'a', 1], 225], 230, [90, 10]],
-  'B-F2 reused id never revives the former owner': [[a1, stop('a', 130), start('a', 140)], [[100, 'a', 0], 120, [135, 'a', 1], 145], 150, [20, 10]],
-  'D-F2 running incumbent holds the slot for any requester': [[a1], [[100, 'a', 0], 115, [120, 'b', 1]], 125, [15, 0, 'reservation'], { slots: 1 }],
-  'D-F2 pending grant holds its slot until the task ends': [[], [[100, 'a', 0], [120, 'b', 1], 'drop', [130, 'b', 1]], 140, [0, 0, 'admit'], { slots: 1 }],
-  'A-F2 mixed rates price each incumbent': [[a1], [[100, 'a', 0], [120, 'b', 1]], 125, [15, 0, 'pacing'], { rate: 720.5 }],
-  'RV-1 clock behind the last accepted check refuses': [[a1], [[100, 'a', 0], [150, null, 0], [140, null, 0]], 150, [40, 0, noClock]],
-  'a forward-stepped grant keeps every second and refuses its task after the clock steps back': [late, [[500, 'a', 0], [130, null, 0, 600]], 600,
-    [3, 0, noClock]],
-  'a forward-stepped grant refuses only its sid, never a fresh one': [late, [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], 600, [3, 0, 'reservation']],
-  'B-F1 a consistent replay is not charged twice': [[a1, stop('a', 130)], [], 150, [20],
-    { books: [book(135, 2, 20, claim(100, 0, 80, { released: true }))] }],
-  'C-F2 a partial legacy history refuses': [[a1], [], 150, [null], { books: [book(120, 5, 0, claim(100, 5, 100))] }],
-  'D-F1 a seeded completed total above the replayed closed spend refuses': [[a1, stop('a', 130)], [], 150, [null],
-    { books: [book(135, 2, 50, claim(100, 0, 50, { released: true }))] }],
-  'a lost total above the replayed spend refuses': [[a1], [], 150, [null], { books: [book(135, 1, 0, claim(100, 0, 0))] }],
-  'RV-2 a re-granted sid with open time above the lost interval refuses': [[start('a', 10), stop('a', 70), start('a', 110), stop('a', 250)], [], 300, [null],
-    { books: [book(200, 3, 60, claim(100, 2, 940), shadowTask, 1000)] }],
-  'a transfer splits one running incarnation at the grant': [[a1], [], 250, [90, 50],
-    { books: [book(150, 1, 0, claim(100, 0, 90)), book(210, 1, 0, claim(200, 1, 100), otherTask)] }],
+  'A-F1 restart spend is poll-invariant': {
+    journal: [a1, a2, start('a', 130)], steps: [[100, 'a', 0], 125, 135, 150], last: 150, expected: [30, 0],
+  },
+  'C-F1 handoff keeps the former owner interval': {
+    journal: [a1, stop('a', 200), start('a', 220)], steps: [[100, 'a', 0], 205, [210, 'a', 1], 225], last: 230, expected: [90, 10],
+  },
+  'B-F2 reused id never revives the former owner': {
+    journal: [a1, stop('a', 130), start('a', 140)], steps: [[100, 'a', 0], 120, [135, 'a', 1], 145], last: 150, expected: [20, 10],
+  },
+  'D-F2 running incumbent holds the slot for any requester': {
+    journal: [a1], steps: [[100, 'a', 0], 115, [120, 'b', 1]], last: 125, expected: [15, 0, 'reservation'], options: { slots: 1 },
+  },
+  'D-F2 pending grant holds its slot until the task ends': {
+    journal: [], steps: [[100, 'a', 0], [120, 'b', 1], 'drop', [130, 'b', 1]], last: 140, expected: [0, 0, 'admit'], options: { slots: 1 },
+  },
+  'A-F2 mixed rates price each incumbent': {
+    journal: [a1], steps: [[100, 'a', 0], [120, 'b', 1]], last: 125, expected: [15, 0, 'pacing'], options: { rate: 720.5 },
+  },
+  'RV-1 clock behind the last accepted check refuses': {
+    journal: [a1], steps: [[100, 'a', 0], [150, null, 0], [140, null, 0]], last: 150, expected: [40, 0, noClock],
+  },
+  'a forward-stepped grant keeps every second and refuses its task after the clock steps back': {
+    journal: late, steps: [[500, 'a', 0], [130, null, 0, 600]], last: 600, expected: [3, 0, noClock],
+  },
+  'a forward-stepped grant refuses only its sid, never a fresh one': {
+    journal: late, steps: [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], last: 600, expected: [3, 0, 'reservation'],
+  },
+  'B-F1 a consistent replay is not charged twice': {
+    journal: [a1, stop('a', 130)], steps: [], last: 150, expected: [20], options: { books: [book(135, 2, 20, claim(100, 0, 80, { released: true }))] },
+  },
+  'C-F2 a partial legacy history refuses': {
+    journal: [a1], steps: [], last: 150, expected: [null], options: { books: [book(120, 5, 0, claim(100, 5, 100))] },
+  },
+  'D-F1 a seeded completed total above the replayed closed spend refuses': {
+    journal: [a1, stop('a', 130)], steps: [], last: 150, expected: [null],
+    options: { books: [book(135, 2, 50, claim(100, 0, 50, { released: true }))] },
+  },
+  'a lost total above the replayed spend refuses': {
+    journal: [a1], steps: [], last: 150, expected: [null], options: { books: [book(135, 1, 0, claim(100, 0, 0))] },
+  },
+  'RV-2 a re-granted sid with open time above the lost interval refuses': {
+    journal: [start('a', 10), stop('a', 70), start('a', 110), stop('a', 250)], steps: [], last: 300, expected: [null],
+    options: { books: [book(200, 3, 60, claim(100, 2, 940), shadowTask, 1000)] },
+  },
+  'a transfer splits one running incarnation at the grant': {
+    journal: [a1], steps: [], last: 250, expected: [90, 50],
+    options: { books: [book(150, 1, 0, claim(100, 0, 90)), book(210, 1, 0, claim(200, 1, 100), otherTask)] },
+  },
+  'an account without boundaries refuses even a closed run': {
+    journal: [a1, a2], steps: [], last: 150, expected: [null], options: { books: [book(135, 2, 0, claim(100, 0, 100, { account: codex }))] },
+  },
 };
 test('admission clock rows hold under every poll order', { timeout: 60000 }, async () => {
-  for (const [name, [journal, steps, last, expected,
-    options]] of Object.entries(clockRows)) for (let mask = 0; mask < 1 << steps.filter(step => typeof step === 'number').length; mask++)
-    deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, name + ' ' + mask);
+  for (const [name, { journal, steps, last, expected, options }] of Object.entries(clockRows)) {
+    for (let mask = 0; mask < 1 << steps.filter(step => typeof step === 'number').length; mask++) {
+      deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, name + ' ' + mask);
+    }
+  }
 });
 test('stale snapshots undercount by at most the freshness window', async () => {
   const f = await pair(), journal = [a1, a2, start('a', 135)], stale = (observed, now) => ({ ...world(journal, observed), now });
@@ -684,6 +718,11 @@ test('the roster must agree with the open run, and each sid keeps event order', 
   deepEqual(await spent([a1], { account_id: alternate }), null);
   deepEqual(await spent([a1], { active_since: 111 }), null);
   deepEqual(await spent([['a', 'turn_started', 115], a1], {}), null);
+  deepEqual(await spent([a1, a2], {}), 10);
+  deepEqual(await spent([a1, a2], { availability: 'running', active_since: 110 }), null);
+  deepEqual(await spent([a1, a2], { availability: 'running', account_id: alternate }), null);
+  const input = observe(125, [running('a', 110)], [a1, ['a', 'turn_started', 130]]);
+  deepEqual((await f.check(input, null)).spent, null);
 });
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
 test('slots and sids are read from every registered owner book', async () => {

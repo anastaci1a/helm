@@ -1,7 +1,9 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
@@ -94,7 +96,8 @@ function spend(grants, runs, t, closed) {
   }
   return total;
 }
-// Interim entry: complete history from seq 1 (length === cursor, contiguous) is the completeness test. A run is identified by sid, start time and account, and Codex is refused, until the certified run table ships.
+// Interim entry: complete history from seq 1 (length === cursor, contiguous) is the completeness test.
+// A run is identified by sid, start time and account, and Codex is refused, until the certified run table ships.
 function clock(books, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history } = events?.result ?? {};
@@ -131,7 +134,8 @@ const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
 const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
   decision.state === 'approved' && same(decision.declaration, task.declaration);
-function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts }, claims, latest, left, remaining, windows, resets, records) {
+function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts },
+  claims, latest, left, remaining, windows, resets, records) {
   const { declaration } = task;
   if (!may(task, ['declared', 'running'])) return 'held';
   if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !same(scope, declaration.scope)) return 'scope';
@@ -157,9 +161,10 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
     !intents.some(intent => intent.at === plan) ? 'reset-due' : 'reset-ineligible';
   if ([...windows.values()].some(exhausted)) return 'exhausted';
   const priced = row => ({ remaining: left(row), rate: row.declaration?.rateReview?.id && row.declaration.rateReview.rate });
-  const work = new Map([[id, { remaining, rate }], ...[...claims].flatMap(([session, grant]) => grant.account === account ? [[session, priced(grant.row)]] : [])]);
+  const work = new Map([[id, { remaining, rate }],
+    ...[...claims].flatMap(([session, grant]) => grant.account === account ? [[session, priced(grant.row)]] : [])]);
   const active = (running ?? []).filter(session => session.account_id === account);
-  if (active.some(({ id, remaining, rate }) => !text(id) || !ordered(0, remaining) || !positive(work.get(id)?.rate ?? rate) ||
+  if (active.some(({ id, remaining, rate }) => !text(id) || !ordered(0, remaining) ||
       (work.has(id) && rate !== undefined && rate !== work.get(id).rate))) return 'unknown-policy';
   for (const { id, remaining, rate } of active)
     work.set(id, { remaining: Math.max(work.get(id)?.remaining ?? 0, remaining), rate: Math.max(work.get(id)?.rate ?? 0, rate ?? 0) });
@@ -193,7 +198,8 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
   const spent = model.spent.get(task) ?? 0, remaining = Math.max(0, size - spent);
   const left = row => Math.max(0, row.declaration?.size - (model.spent.get(row) ?? 0));
-  const claims = new Map([...latest].filter(([sid, { cut, row }]) => openRun(runs.get(sid)) || !terminal(row) && !runs.get(sid).some(run => run.seq > cut.cursor)));
+  const claims = new Map([...latest].filter(([sid, { cut, row }]) =>
+    openRun(runs.get(sid)) || !terminal(row) && !runs.get(sid).some(run => run.seq > cut.cursor)));
   const own = [...claims.values()].filter(grant => grant.row === task);
   const depleted = own.some(grant => [...windows(grant.account).values()].some(exhausted));
   const stop = previous.stop ?? (spent >= 2 * size ? 'twice-size' : depleted ? 'exhausted' : null);
@@ -388,9 +394,11 @@ function importBook(legacy, owner, registration, judgeAt) {
       const { proof, reply, digest: replyHash } = entry, grant = binding.judgment?.(entry);
       const [project, lead] = owner, { config, turn, reply: replyId } = proof ?? {};
       requireThat(row.kind === 'task' && text(row.owner) && text(grant) && (entry.grant === undefined || entry.grant === grant) &&
-        entry.claim === undefined && entry.outcome === undefined && [turn, replyId].every(text) && same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
+        entry.claim === undefined && entry.outcome === undefined && [turn, replyId].every(text) &&
+        same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
         typeof reply === 'string' && digest(reply) === replyHash &&
-        checkedEvidence(proof, judgeBinding({ project, lead, task, turn, cut: config }, replyId, row.owner, judgeAt(config)), replyHash), 'unverified legacy judgment');
+        checkedEvidence(proof, judgeBinding({ project, lead, task, turn, cut: config }, replyId, row.owner, judgeAt(config)), replyHash),
+        'unverified legacy judgment');
       held ||= (pins.get(turn) ?? config) !== config;
       pins.set(turn, config);
       return { ...entry, grant };
@@ -528,7 +536,8 @@ export function helm(host, credential) {
         const state = known.length && known.length === refs.length ? 'resolved' : 'unresolved';
         if (stageOnce(entries, incident(task, proof ? [...key, index] : [replyId, index], { state, index, span: reply })) && held) hold ||= 'HOLD';
       }
-      const result = { resolved: [...resolved], hold, correction: entries.some(entry => entry.state === 'unresolved') ? 'Record a disposition for captured candidates.' : null };
+      const unresolved = entries.some(entry => entry.state === 'unresolved');
+      const result = { resolved: [...resolved], hold, correction: unresolved ? 'Record a disposition for captured candidates.' : null };
       if (proof) entries.push({ ...task, hold, judgments: [...task.judgments ?? [], { key, grant, digest: replyHash, proof, reply, result }] });
       else if (hold !== task.hold) entries.push({ ...task, hold });
       if (entries.length) await save(entries);
