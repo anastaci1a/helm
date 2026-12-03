@@ -67,7 +67,7 @@ function incarnations(history, sids, observed) {
     if (provider !== 'claude') return;
     if (source === 'supervisor') {
       if (kind === 'run_started' && (open?.window || !ordered(...window))) return;
-      if (kind === 'run_started') open ? open.window = window : list.push({ start: window[0], window, seq });
+      if (kind === 'run_started') open ? open.window = window : list.push({ window, seq });
       else if (kind === 'run_ended' && open) open.end = at;
       continue;
     }
@@ -76,8 +76,8 @@ function incarnations(history, sids, observed) {
     if (open) open.idle = ['session_started', 'session_ended', 'turn_started', 'compacted'].includes(kind) ? undefined :
       ['idle', 'turn_completed'].includes(kind) ? open.idle ?? at : open.idle;
     if (kind === 'session_started' && !['compact', 'clear'].includes(detail?.source)) {
-      if (!['startup', 'resume'].includes(detail?.source) || open?.hook) return;
-      open ? open.hook = true : list.push({ start: at, hook: true, seq });
+      if (!['startup', 'resume'].includes(detail?.source) || open?.hook !== undefined) return;
+      if (open) open.hook = at; else list.push({ hook: at, seq });
     } else if (kind === 'session_ended' && detail?.reason !== 'clear') {
       if (!['prompt_input_exit', 'logout'].includes(detail?.reason) || !(open ?? list.at(-1)?.window)) return;
       if (open) open.end = at;
@@ -90,9 +90,9 @@ function spend(grants, runs, t, closed) {
   const total = new Map();
   for (const [id, list] of runs) {
     const owned = grants.filter(grant => grant.id === id).sort(byCut);
-    for (const { start, end, seq } of list) {
+    for (const { hook, window, end, seq } of list) {
       if (closed && !(end <= t)) continue;
-      let from = start;
+      let from = window && !ordered(window[0], hook, window[1]) ? window[0] : hook;
       for (let k = owned.findLastIndex(grant => grant.cut.cursor < seq); k < owned.length; k++) {
         const to = Math.min(Math.max(owned[k + 1]?.at ?? Infinity, from), end ?? t, t);
         if (k >= 0 && to > from) total.set(owned[k].row, (total.get(owned[k].row) ?? 0) + to - from);
@@ -116,7 +116,7 @@ function clock(books, task, previous, { state, events, now }) {
     .filter(({ id, row }) => !terminal(row) || sessions.some(session => session.id === id && session.availability !== 'stopped')));
   const gaps = events.result.cut?.open_gaps;
   if (!Array.isArray(gaps) || [...gaps, ...history.filter(event => event.kind === 'run_gap').map(event => event.detail)].some(gap => gap?.covered_by == null &&
-      grants.some(grant => (gap?.session_id == null ? (gap?.account_id ?? grant.account) === grant.account : gap.session_id === grant.id) &&
+      grants.some(grant => (gap?.account_id ?? grant.account) === grant.account && (gap?.session_id ?? grant.id) === grant.id &&
         !ordered(gap?.to, grant.at)))) return;
   const runs = incarnations(history, new Set(grants.map(grant => grant.id)), observed);
   const latest = new Map(grants.sort(byCut).map(grant => [grant.id, grant]));
@@ -124,7 +124,7 @@ function clock(books, task, previous, { state, events, now }) {
       ![...runs].every(([id, list]) => {
         const open = openRun(list), session = sessions.find(row => row.id === id);
         return open ? session?.availability === 'running' && session.account_id === latest.get(id).account &&
-          (session.active_since === open.start || ordered(open.window?.[0], session.active_since, open.window?.[1])) :
+          (session.active_since === open.hook || ordered(open.window?.[0], session.active_since, open.window?.[1])) :
           !session || session.availability === 'stopped';
       })) return;
   const legacy = previous.owned && Object.values(previous.owned);

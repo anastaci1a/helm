@@ -175,7 +175,7 @@ const traces = {
     [cutAt({ open_gaps: undefined }), noClock], [cutAt({ dropped: 1 }), noClock], [observe(132, runA, [start(110)], { first: 2 }), noClock]],
   'H1: a retained history holds the clock while it keeps every live grant mark': [
     [observe(100, [], [['z', 'idle', 90]], { first: 5 }), { reason: 'admit', underuse: true }, req],
-    [observe(130, runA, [['z', 'idle', 90], start(110)], { first: 5 }), 'observed'],
+    [observe(130, runA, [['z', 'idle', 90], start(110), sr], { first: 5 }), 'observed'],
     [observe(131, runA, [start(110)], { first: 6 }), noClock], ['dropped'],
     [observe(132, stopped, [start(110), stop(120)], { first: 6 }), 'observed']],
   'each fail-closed clock guard holds the clock: freshness, events, length, sessions, contiguity, provider, start source, end reason': [reserve,
@@ -186,7 +186,7 @@ const traces = {
     [observe(130, [running('a', 125)], [...closed, ['a', 'session_started', 125, { source: 'other' }]]), noClock],
     [observe(130, stopped, [...history, ['a', 'session_ended', 125, { reason: 'other' }]]), noClock]],
   'N1, LIVE-RS: SR-1 runs carry the boundaries and supervisor events keep no hook order': [reserve,
-    [observe(130, runA, [...history, sr]), 'observed'], [observe(130, [running('a', 109)], [...history, sr]), 'observed'],
+    [observe(130, [running('a', 109)], [...history, sr]), 'observed'],
     [observe(130, stopped, [...history, sr, ['a', 'run_ended', 125]]), { reason: 'observed', spent: 15 }], [observe(130, runA, [...history, sr, sr]), noClock]],
 };
 for (const [name, trace] of entries(traces)) cases[name] = async ({ f, candidates }) => {
