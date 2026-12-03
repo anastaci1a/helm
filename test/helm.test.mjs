@@ -7,32 +7,44 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
 import { helm, landingEvidence } from '../src/helm.mjs';
+const { entries, fromEntries, keys } = Object, { parse, stringify } = JSON;
 const resultHold = { resolved: [], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' };
-const task = { id: 'task:1', kind: 'task', state: 'declared', owner: 'agent', declaration: { scope: 'proof' } };
-const question = { id: 'question:1', kind: 'question', state: 'open', opened: 0, default: 'continue' };
+const taskId = 'task:1', questionId = 'question:1', agent = 'agent';
+const worker = { role: 'worker', subject: agent };
+const proof = { scope: 'proof' }, task = { id: taskId, kind: 'task', state: 'declared', owner: agent, declaration: proof };
+const promiseId = 'promise:1';
+const question = { id: questionId, kind: 'question', state: 'open', opened: 0, default: 'continue' };
 const denied = run => rejects(run, /scope unavailable/);
-const hash = bytes => createHash('sha256').update(bytes).digest('hex'), sha = value => hash(JSON.stringify(value));
+const hash = bytes => createHash('sha256').update(bytes).digest('hex'), sha = value => hash(stringify(value));
 const cases = {
   'record revision, frozen declaration and question expiry': async ({ f }) => {
-    await rejects(f.write(0, { ...task, hold: 'stale' }), /revision conflict/);
-    await rejects(f.write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
-    for (const id of ['x', 'question:1 x', 'question:' + 'a'.repeat(120), 'promise:1']) await rejects(f.write(1, { ...question, id }),
-      /invalid record identity/);
-    for (const deadline of ['tomorrow', Infinity, NaN, 1800001]) await rejects(f.write(1, { ...question, deadline }),
+    const { write, bind, host } = f;
+    await rejects(write(0, { ...task, hold: 'stale' }), /revision conflict/);
+    await rejects(write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
+    const invalidIds = ['x', 'question:1 x', 'question:' + 'a'.repeat(120), promiseId];
+    for (const row of [...invalidIds.map(id => ({ ...question, id })), { ...task, kind: ['task'] }])
+      await rejects(write(1, row), /invalid record identity/);
+    for (const deadline of ['tomorrow', Infinity, NaN, 1800001]) await rejects(write(1, { ...question, deadline }),
       deadline === 1800001 ? /needs a reason/ : /finite timestamp/);
-    const writer = f.bind({ approval: sha([1, question]) });
-    f.host.beforeWrite = writer.revoke;
+    const writer = bind({ approval: sha([1, question]) });
+    host.beforeWrite = writer.revoke;
     await denied(writer.write(1, question));
-    f.host.beforeWrite = undefined;
-    await f.write(1, question);
-    for (const [action, at, now] of [['question:2', 1800000, 1800000], [question.id, Infinity, Infinity],
-      [question.id, 1, 1800000]]) await denied(f.bind({ action, now: at }).expire(question.id, now));
-    for (const [now, revision] of [[1799999, undefined], [1800000, 3]]) equal(await f.bind({ action: question.id, now }).expire(question.id, now), revision);
+    host.beforeWrite = undefined;
+    await write(1, question);
+    for (const [action, at, now] of [['question:2', 1800000, 1800000], [questionId, Infinity, Infinity],
+      [questionId, 1, 1800000]]) await denied(bind({ action, now: at }).expire(questionId, now));
+    for (const [now, revision] of [[1799999, undefined], [1800000, 3]]) equal(await bind({ action: questionId, now }).expire(questionId, now), revision);
     deepEqual(f.book.rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
-    await denied(f.write(3, { ...task, state: 'reviewed' }));
-    await f.write(3, { ...task, state: 'ready' });
-    await f.write(4, { ...approval, declaration: task.declaration, result: 'r' });
+    const overQuota = observe(100).policy.accounts;
+    overQuota[account].windows.seven_day.quota = 101;
+    for (const patch of [{ slots: 0 }, { stallSeconds: 0.5 }, { accounts: overQuota }]) await rejects(f.check({ ...firstObservation, policy: { ...firstObservation.policy, ...patch } }, null), /invalid bootstrap policy/);
+    const { cut } = f.archive({ ...firstObservation.policy, slots: 1.5 });
+    await rejects(bind({}, f.reopen({ cut })).read(taskId), /invalid bootstrap policy/);
+    await denied(write(3, { ...task, state: 'reviewed' }));
+    await write(3, { ...task, state: 'ready' });
+    await write(4, { ...approval, declaration: proof, result: 'r' });
     equal(f.row.state, 'reviewed');
+    await rejects(write(5, { ...approval, state: 'open' }, worker), /bound signer/);
   },
   'frozen action input and concurrent retry': async ({ f, act, intent, native }) => {
     const input = { kind: 'work', settings: { enabled: true } }, approved = structuredClone(input);
@@ -45,26 +57,28 @@ const cases = {
     deepEqual([saved.input, saved.receipt, native.runs, receipts], [approved, 'done', 2, ['done', 'done']]);
   },
   'retry recovers from the authoritative store after cache loss': async ({ f, act, intent, native, t }) => {
+    const { write } = f;
     equal(await act(), undefined);
-    await faulted(t, 'rmSync', path => fs.symlinkSync(f.path, path), () => rejects(f.write(2, question), { code: 'EEXIST' }));
-    await f.write(2, question);
+    await faulted(t, 'rmSync', path => fs.symlinkSync(f.path, path), () => rejects(write(2, question), { code: 'EEXIST' }));
+    await faulted(t, 'fstatSync', () => fs.statSync(f.path), () => rejects(write(2, question), /host lock replaced/));
+    await write(2, question);
     native.lookup = async () => 'recovered';
     equal(await act({ kind: 'work' }), 'recovered');
-    deepEqual([intent().receipt, native.runs, f.book.rows[1].id], ['recovered', 1, question.id]);
+    deepEqual([intent().receipt, native.runs, f.book.rows[1].id], ['recovered', 1, questionId]);
   },
   'whole-reply capture, scoped references, HOLD and a protected operator hold': async ({ f, act, candidates }) => {
-    await f.write(1, { id: 'promise:1', kind: 'promise', state: 'open' });
+    await f.write(1, { id: promiseId, kind: 'promise', state: 'open' });
     const operator = f.bind({ role: 'operator', subject: 'operator' });
     for (const [actor, verb] of [[{ role: 'operator', subject: '' }, 'hold'], [{ subject: 'other' }, 'read'],
-      [{ role: 'worker' }, 'read']]) await denied(f.bind(actor)[verb](...(verb === 'hold' ? [f.rev, 'protected'] : [task.id])));
-    for (const [index, hold] of Array(2).fill(['HOLD until review.', 'HOLD deployment.', 'HOLD: do not deploy.',
+      [{ role: 'worker' }, 'read']]) await denied(f.bind(actor)[verb](...(verb === 'hold' ? [f.rev, 'protected'] : [taskId])));
+    for (const [index, hold] of Array(2).fill(['HOLD until review.', 'hold deployment.', 'HOLD: do not deploy.',
       'Operator HOLD: do not deploy.']).flat().entries()) {
       const reply = `promise:1 done; I will send.\nIf approved:\n“I will not run.\nI will never deploy.”\n${hold} A workaround. A failure. We decided.`;
       const before = f.rev, held = index < 4 ? ['HOLD'] : ['protected', 'operator'];
       equal(await f.write(before, task), before + 1);
       if (index === 4) equal(await operator.hold(before + 1, 'protected'), before + 2);
-      deepEqual([f.row.hold, (await f.bind().read(task.id)).holder], index < 4 ? [undefined, undefined] : held);
-      deepEqual(await f.stop(String(index), reply), { resolved: ['promise:1'], hold: held[0], correction: resultHold.correction });
+      deepEqual([f.row.hold, (await f.bind().read(taskId)).holder], index < 4 ? [undefined, undefined] : held);
+      deepEqual(await f.stop(String(index), reply), { resolved: [promiseId], hold: held[0], correction: resultHold.correction });
       const captured = f.book;
       equal((await f.stop(String(index), reply)).correction, null);
       deepEqual(f.book, captured);
@@ -74,92 +88,109 @@ const cases = {
     const { revision } = f.book;
     for (const actor of [{}, { role: 'operator', subject: 'other' }]) await denied(f.bind(actor).release(revision));
     deepEqual([await operator.release(revision), f.row.hold], [revision + 1, undefined]);
+    equal((await f.stop('x', 'UPHOLD HOLDING.')).hold, undefined);
   },
 };
-const [account, alternate, codex] = ['claude:work', 'claude:personal', 'codex:work'],
-  accounts = Object.fromEntries([account, alternate, codex].map(id => [id, ['seven_day']]));
+const accountIds = ['claude:work', 'claude:personal', 'codex:work'], [account, alternate, codex] = accountIds;
+const accounts = fromEntries(accountIds.map(id => [id, ['seven_day']]));
 const shadowTask = { ...task, state: 'running', declaration: { ...task.declaration, sha: 'source', tree: 'candidate', target: 'base',
   checks: ['unit'], accounts, size: 100, rateReview: { id: 'bound', rate: 360 } } };
-const approval = { id: 'decision:approval', kind: 'decision', parent: task.id, state: 'approved', declaration: shadowTask.declaration };
-const source = { approval: approval.id, target: 'base', hull: { verdict: 'pass', base: { tree: 'base' }, candidate: { tree: 'candidate' } },
+const approvalId = 'decision:approval', approval = { id: approvalId, kind: 'decision', parent: taskId, state: 'approved', declaration: shadowTask.declaration };
+const source = { approval: approvalId, target: 'base', hull: { verdict: 'pass', base: { tree: 'base' }, candidate: { tree: 'candidate' } },
   gate: { sha: 'source', passed: ['unit'] } };
 const running = (id, active_since, account_id = account, activity = 'busy') => ({ id, account_id, active_since, activity, availability: 'running',
   live_activity: { state: activity === 'idle' ? 'turn_ended' : 'working' } });
-const stopped = [{ id: 'a', account_id: account, availability: 'stopped' }];
-const start = (id, at) => [id, 'session_started', at, { source: 'startup' }];
-const stop = (id, at) => [id, 'session_ended', at, { reason: 'prompt_input_exit' }];
-const history = [start('a', 110)], runA = [running('a', 110)];
-const request = (id = 'a', target = account) => ({ id, account: target, scope: 'proof' });
-const observe = (now, sessions = [], journal = [], { used = 0, plan, credit = 1, patch = {}, gap = false } = {}) => {
+const stoppedSession = id => ({ id, account_id: account, availability: 'stopped' });
+const stopped = [stoppedSession('a')];
+const start = (at, id = 'a') => [id, 'session_started', at, { source: 'startup' }];
+const stop = (at, id = 'a') => [id, 'session_ended', at, { reason: 'prompt_input_exit' }];
+const a1 = start(110), history = [a1], closed = [a1, stop(120)], runA = [running('a', 110)];
+const request = (id = 'a', target = account) => ({ id, account: target, ...proof });
+const observe = (now, sessions = [], journal = [], { used = 0, plan, credit = 1, patch = {}, gap = false, more = false } = {}) => {
   const seven_day = patch && { fresh: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 1000, used_percent: used, ...patch };
   const pace = { band: [0.75, 1], internal_reset_epoch: plan, resets_left: { seven_day: credit },
     windows: { seven_day: { baseline: used, quota: 25, until: 1000, cycle: 'week' } } };
   const events = journal.map(([session_id, kind, at, detail = {}, provider = 'claude'], index) =>
     ({ seq: index + 1, session_id, provider, source: provider === 'claude' ? 'hook' : 'supervisor', kind, at, detail }));
   return {
-    now, source, policy: { slots: 4, stallSeconds: 20, accounts: Object.fromEntries(Object.keys(accounts).map(id => [id, pace])) },
-    usage: { result: { accounts: Object.keys(accounts).map(account_id => ({ account_id, meter: { windows: { seven_day } } })) } },
+    now, source, policy: { slots: 4, stallSeconds: 20, accounts: fromEntries(accountIds.map(id => [id, pace])) },
+    usage: { result: { accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { seven_day } } })) } },
       state: { result: { snapshot: { observed_at: now, fresh: true }, sessions } },
-    events: { result: { cursor: events.length, gap, more: false, events } },
+    events: { result: { cursor: events.length, gap, more, events } },
   };
 };
-const idle = (now, used) => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', 'turn_completed', 120]], { used });
-const reset = (now, used, credit) => observe(now, [], [], { used, credit, plan: 101 });
-const req = request(), noClock = 'unknown-clock';
-const reserve = [observe(100), req, { reason: 'admit', underuse: true }];
+const idle = (now, used, patch, first = 'turn_completed') => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', first, 120], ['a', 'idle', 125]], { used, patch });
+const emptyAt = (now, options) => observe(now, [], [], options);
+const reset = (now, used, credit) => emptyAt(now, { used, credit, plan: 101 });
+const req = request(), nextRequest = request('b'), noClock = 'unknown-clock';
+const activeAt = now => observe(now, runA, history);
+const endedAt = (now, end) => observe(now, stopped, [...history, stop(end)]);
+const firstObservation = observe(100), incumbent = activeAt(110);
+const price = { id: 'a', account_id: account, remaining: 100 }, priced = { ...incumbent, running: [price] };
+const reserve = [firstObservation, { reason: 'admit', underuse: true }, req];
+const otherTree = { tree: 'other' };
+const evidence = (patch, hullPatch) => [{ ...firstObservation, source: { ...source, ...patch, hull: { ...source.hull, ...hullPatch } } }, 'evidence', req];
+const unknownPolicy = 'unknown-policy';
+const twiceSize = 'twice-size';
+const quiet = { incidents: [] };
+const stall = { incidents: [['stall', 120]] };
 const traces = {
   'fresh window admits and underuse advises': [reserve],
   'stale, null, future and inconsistent windows refuse': [{ observed_at: 79 }, null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null },
     { fresh: false }, { resets_at: 200 }, { used_percent: 101 }, { cycle_started_at: null }, { resets_at: '1000' }]
-    .map(patch => [observe(200, [], [], { patch }), req, 'unknown-window']),
+    .map(patch => [emptyAt(200, { patch }), 'unknown-window', req]),
   'reservation and running identity count once': [reserve,
-    [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), 'admit']],
-  'A-F2 a running incumbent needs a price and its fractional rate counts': [[observe(110, runA, history), request('b'), 'unknown-policy'],
-    [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100 }] }, request('b'), 'unknown-policy'],
-    ...[720, 720.5].map(rate => [{ ...observe(110, runA, history), running: [{ id: 'a', account_id: account, remaining: 100, rate }] }, request('b'),
-      'pacing'])],
-  'a rebuilt log past a grant cut refuses': [[observe(115, stopped, [...history, stop('a', 114)]), request('b'), 'admit'],
-    [observe(120, stopped, [...history, stop('a', 113)]), null, noClock],
-      [observe(121, stopped, [...history, stop('a', 114)]), null, 'observed']],
+    [priced, 'admit', nextRequest]],
+  'A-F2 a running incumbent needs a price and its fractional rate counts': [[incumbent, unknownPolicy, nextRequest],
+    [priced, unknownPolicy, nextRequest],
+    ...[720, 720.5].map(rate => [{ ...incumbent, running: [{ ...price, rate }] }, 'pacing', nextRequest])],
+  'a rebuilt log past a grant cut refuses': [[endedAt(115, 114), 'admit', nextRequest],
+    [endedAt(120, 113), noClock],
+      [endedAt(121, 114), 'observed']],
   'reset requires recorded time, exhausted weekly window and stored reset': [
-    [observe(100, [], [], { used: 100 }), req, 'exhausted'],
-    [reset(100, 100), req, 'exhausted'],
-    ...[reset(101, 0), reset(101, 100, 0)].map(input => [input, req, 'reset-ineligible']),
-    ...['reset-due', 'reset-unconfirmed'].map(reason => [reset(101, 100), req, reason]),
+    [emptyAt(100, { used: 100 }), 'exhausted', req],
+    [reset(100, 100), 'exhausted', req],
+    ...[reset(101, 0), reset(101, 100, 0)].map(input => [input, 'reset-ineligible', req]),
+    ...['reset-due', 'reset-unconfirmed'].map(reason => [reset(101, 100), reason, req]),
     ...[{ at: 100 }, { account_id: alternate }, { outcome: 'no' }, { cycle: 'other' }, { cycle: 'week' },
-      {}].map((bad, i) => [{ ...observe(102, [], [], { plan: 101,
+      {}].map((bad, i) => [{ ...emptyAt(102, { plan: 101,
       patch: { cycle: i === 4 ? 'week' : 'week2' } }),
         resetReceipts: { [account]: { at: 101, account_id: account, outcome: 'reset', cycle: 'week2', ...bad } } },
-      req, i < 5 ? 'reset-unconfirmed' : 'plan-missed']), [reset(102, 0), req, 'plan-missed']],
-  'usage below the pace baseline is unknown policy': [[observe(100, [], [], { used: 50, patch: { used_percent: 10 } }), request(),
-    'unknown-policy']],
-  'missed plan does not redeem': [[reset(102, 100), req, 'plan-missed']],
+      i < 5 ? 'reset-unconfirmed' : 'plan-missed', req]), [reset(102, 0), 'plan-missed', req]],
+  'evidence, scope and sid refuse': [evidence({ target: 'other' }, { base: otherTree }),
+    evidence({}, { verdict: 'fail' }), ...['base', 'candidate'].map(key => evidence({}, { [key]: otherTree })),
+    ...[[], 'unit'].map(passed => evidence({ gate: { ...source.gate, passed } })),
+    [firstObservation, 'scope', { ...req, scope: 'other' }],
+    [firstObservation, 'reservation', request('a b')], [observe(100, [running('x', 90)]), 'reservation', request('x')]],
+  'usage below the pace baseline is unknown policy': [[emptyAt(100, { used: 50, patch: { used_percent: 10 } }), unknownPolicy, req]],
+  'missed plan does not redeem': [[reset(102, 100), 'plan-missed', req]],
   'accounts without boundaries hold transfers with unknown time': [
-    [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), request('a', codex), { reason: noClock, spent: null }]],
-  'concurrent runtime sums and compaction keeps counting': [reserve, [observe(100), request('b'), 'admit'],
-    [observe(100), request('c'), 'pacing'],
-    [observe(150, [...runA, running('b', 120)], [...history, start('b', 120), ['a', 'compacted', 125], ['a', 'session_started', 125, { source: 'compact' }]]),
-      null, { spent: 70 }]],
+    [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), { reason: noClock, spent: null }, request('a', codex)]],
+  'concurrent runtime sums and compaction keeps counting': [reserve, [firstObservation, 'admit', nextRequest],
+    [firstObservation, 'pacing', request('c')],
+    [observe(150, [...runA, running('b', 120)], [...history, start(120, 'b'), ['a', 'compacted', 125], ['a', 'session_started', 125, { source: 'compact' }]]),
+      { spent: 70 }]],
   'event gap and backward time hold work': [reserve,
-    ...[observe(101, [], [], { gap: true }), observe(99)].map(input => [input, request('b'), noClock])],
+    ...[emptyAt(101, { gap: true }), emptyAt(101, { more: true }), observe(99)].map(input => [input, noClock, nextRequest])],
   'twice-size stop persists after restart and retains reservation until confirmed': [reserve,
-    [observe(210, runA, history), null, { atSize: true }],
-    [observe(310, runA, history), null, { stop: 'twice-size' }],
-    [observe(311, stopped, history), null, { reason: noClock, spent: null, stop: 'twice-size' }],
-    [observe(312, stopped, [...history, stop('a', 310)]), null, { stop: 'twice-size', spent: 200 }]],
+    [activeAt(210), { atSize: true, reason: 'reservation' }, nextRequest],
+    [activeAt(310), { stop: twiceSize }],
+    [observe(311, stopped, history), { reason: noClock, spent: null, stop: twiceSize }],
+    [endedAt(312, 310), { stop: twiceSize, spent: 200 }]],
   'paused and quota-wait do not stall': [reserve,
-    ['paused'], [idle(140), null, { incidents: [] }],
-    ['running'], [idle(141, 100), null, { incidents: [], stop: 'exhausted' }]],
+    ['paused'], [idle(140), quiet],
+    ['running'], [idle(140, 0, null), quiet], [idle(141, 100), { ...quiet, stop: 'exhausted' }], [activeAt(142), { reason: 'stop-pending', stop: 'exhausted' }, req]],
   'active turn is not a stall': [reserve,
-    [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), null, { incidents: [] }]],
-  'one incident per stall': [reserve, [idle(139), null, { incidents: [] }], ...[140, 141].map(now => [idle(now), null, { incidents: [['stall', 120]] }])],
+    [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), quiet]],
+  'idle starts the stall clock': [reserve, [idle(140, 0, {}, 'idle'), stall]],
+  'one incident per stall': [reserve, [idle(139), quiet], ...[140, 141].map(now => [idle(now), stall])],
 };
-for (const [name, trace] of Object.entries(traces)) cases[name] = async ({ f, candidates }) => {
+for (const [name, trace] of entries(traces)) cases[name] = async ({ f, candidates }) => {
   await f.write(1, approval);
-  for (const [input, request, expected] of trace) {
+  for (const [input, expected, request = null] of trace) {
     if (typeof input === 'string') { await f.write(f.rev, { ...shadowTask, state: input }); continue; }
     const actual = { ...await f.check(input, request), incidents: candidates().map(row => [row.reason, row.at]) };
-    for (const [key, value] of Object.entries(typeof expected === 'string' ? { reason: expected } : expected)) deepEqual(actual[key], value, key);
+    for (const [key, value] of entries(typeof expected === 'string' ? { reason: expected } : expected)) deepEqual(actual[key], value, key);
   }
 };
 const repo = mkdtempSync(tmpdir() + '/hull-');
@@ -173,19 +204,24 @@ const [previous, result] = git('rev-parse', 'HEAD^', 'HEAD').split('\n');
 const moved = git('commit-tree', previous + '^{tree}', '-p', previous, '-m', 'target moved'),
   refreshed = git('commit-tree', 'HEAD^{tree}', '-p', moved, '-p', result, '-m', 'rebuilt merge');
 const checker = import.meta.dirname + '/../.hull/hull.mjs', artifact = 'a'.repeat(64);
-const hull = JSON.parse(shell(process.execPath, [checker, 'check', '--base', previous]));
+const hull = parse(shell(process.execPath, [checker, 'check', '--base', previous]));
 const landing = { ...task.declaration, ref: 'refs/heads/main', sha: result, checker: hull.checker,
   paths: [...hull.paths, '.hull/score.json'], components: ['helm'], positive: hull.deltas, checks: ['unit'] };
+const zero = { total: 0, production: 0, tests: 0 }, baseTree = hull.base.tree;
 for (const [name, patch, declaration = {}, accepted = false] of [
-  ['refuses wrong base tree', { base: { ...hull.base, tree: hull.candidate.tree } }],
-  ['refuses wrong candidate tree', { candidate: { ...hull.candidate, tree: hull.base.tree } }],
-  ['refuses modified score baseline', { paths: ['.hull/score.json'] }],
-  ['refuses missing delta', { deltas: undefined }],
-  ['accepts measured zero delta', { deltas: { helm: { total: 0, production: 0, tests: 0 } } }, { components: [] }, true],
-  ['refuses empty delta', { deltas: {} }, { components: [] }],
-  ['refuses string paths', {}, { paths: hull.paths.map(path => 'x/' + path + '.bak').join(',') }],
-  ['refuses unknown verdict', { verdict: 'unknown' }],
-]) test('Hull ' + name, () => equal(landingEvidence({ ...landing, ...declaration }, { ...hull, ...patch }, hull.base.tree, hull.candidate.tree), accepted));
+  ['wrong base tree', { base: { ...hull.base, tree: hull.candidate.tree } }],
+  ['wrong candidate tree', { candidate: { ...hull.candidate, tree: baseTree } }],
+  ['modified score baseline', { paths: ['.hull/score.json'] }],
+  ['missing delta', { deltas: undefined }],
+  ['measured zero delta', { deltas: { helm: zero } }, { components: [] }, true],
+  ['empty delta', { deltas: {} }, { components: [] }],
+  ['string paths', {}, { paths: hull.paths.map(path => 'x/' + path + '.bak').join(',') }],
+  ['unknown verdict', { verdict: 'unknown' }],
+  ['unmeasured component', {}, { components: ['helm', 'ghost'] }],
+  ['string delta', { deltas: { ...hull.deltas, helm: { ...hull.deltas.helm, total: '-1e9' } } }],
+  ['undeclared growth', { deltas: { ...hull.deltas, hull: { ...zero, total: 1 } } }],
+  ['unmeasured base map', { base: { tree: baseTree } }],
+]) test('Hull ' + (accepted ? 'accepts ' : 'refuses ') + name, () => equal(landingEvidence({ ...landing, ...declaration }, { ...hull, ...patch }, baseTree, hull.candidate.tree), accepted));
 const retire = { input: { kind: 'retire' } };
 const lifecycle = {
   'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
@@ -213,7 +249,7 @@ const lifecycle = {
   'execution-time stop becomes unknown after intent': [[{ ...retire, loseStop: true }]],
   'execution-time owner changes before second removal': [[{ ...retire, transfer: true }, 'refused', 1]],
 };
-for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f, act, intent, native, t }) => { const [[first]] = trace;
+for (const [name, trace] of entries(lifecycle)) cases[name] = async ({ f, act, intent, native, t }) => { const [[first]] = trace;
   if (first.moveHead) {
     t.mock.method(childProcess, 'execFileSync', (bin, ...args) => {
       const stdout = execFileSync(bin, ...args);
@@ -224,11 +260,11 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f,
     t.after(() => unmock(t));
     t.after(() => git('update-ref', 'HEAD', result));
   }
-  const declaration = first.input?.kind === 'close' ? task.declaration : { ...landing, ...first.declaration },
-    review = { ...approval, declaration, expected: previous, result: first.result ?? result, parent: first.parent ?? task.id, artifact };
+  const declaration = first.input?.kind === 'close' ? proof : { ...landing, ...first.declaration },
+    review = { ...approval, declaration, expected: previous, result: first.result ?? result, parent: first.parent ?? taskId, artifact };
   await f.enroll([{ ...task, state: 'reviewed', declaration }, ...(first.parent ? [{ ...task, id: first.parent, declaration }] : []), review], 2);
   await rejects(f.write(2, { ...f.row, state: 'landed' }), /requires an action receipt/);
-  const files = { owned: task.owner, next: task.owner, foreign: 'other', sibling: task.owner };
+  const files = { owned: agent, next: agent, foreign: 'other', sibling: agent };
   let target = previous;
   for (const [step, receipt = 'refused', effects = 0, state = 'reviewed'] of trace) { target = step.at ?? target;
     const stop = () => step.loseStop && f.row.actions?.length ? undefined : step.stop ?? 'confirmed';
@@ -239,8 +275,8 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f,
     native.gate = sha => ({ sha: step.gateSha ?? sha, passed: ['unit'] });
     native.target = () => step.observed ?? target;
     native.lookup = () => step.recover ? result : undefined;
-    native.preservation = async () => ({ task: task.id, owner: task.owner, stop: stop(), reachable: step.reachable ?? true,
-      work: step.work ?? 'clean', resources: Object.entries(files).map(([id, owner]) => ({ id, owner, task: id === 'sibling' ? 'task:2' : task.id })) });
+    native.preservation = async () => ({ task: taskId, owner: agent, stop: stop(), reachable: step.reachable ?? true,
+      work: step.work ?? 'clean', resources: entries(files).map(([id, owner]) => ({ id, owner, task: id === 'sibling' ? 'task:2' : taskId })) });
     native.remove = async (_, resource) => { equal(intent().plan.kind, 'retire'); native.runs++;
       if (stop() !== 'confirmed' || files[resource.id] !== resource.owner || resource.id === 'sibling') return false;
       if (step.transfer) files.next = 'other';
@@ -253,14 +289,14 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f,
     equal(await act({ kind: 'land', review: review.id, ...step.input }, step.action), receipt ?? undefined);
     if (receipt === null) equal(f.row.actions[0].receipt, undefined);
     const owned = receipt === 'cleaned' ? [] : step.transfer ? ['next'] : ['owned', 'next'];
-    deepEqual([f.row.state, native.runs, Object.keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
+    deepEqual([f.row.state, native.runs, keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
 test('vendored Hull matches the pinned upstream bytes',
   () => equal(hash(readFileSync(checker)), 'f6e7bd24cd49edeab5f99c72f60e4fabc5cb2d2015d27f4c2a9ead95077ff5d6'));
-const roster = sha('offline roster'), put = (path, value) => writeFileSync(path, JSON.stringify(value));
-const identity = path => { const { dev, ino } = lstatSync(path); return [dev, ino]; }, ownerKey = actor => JSON.stringify([actor.project, actor.lead]);
-const lead = { project: 'project', lead: 'lead', worker: task.owner, task: task.id, role: 'lead', subject: 'lead' };
+const roster = sha('offline roster'), put = (path, value) => writeFileSync(path, stringify(value));
+const identity = path => { const { dev, ino } = lstatSync(path); return [dev, ino]; }, ownerPair = ({ project, lead }) => [project, lead], ownerKey = actor => stringify(ownerPair(actor));
+const lead = { project: 'project', lead: 'lead', worker: agent, task: taskId, role: 'lead', subject: 'lead' };
 const tag = ({ key, digest, grant }, value) => ({ key, digest, grant, value });
 const unmock = t => { t.mock.restoreAll(); syncBuiltinESMExports(); };
 const mockOnce = (t, method, fault) => { t.mock.method(fs, method, fault, { times: 1 }); syncBuiltinESMExports(); };
@@ -269,13 +305,13 @@ function fixture(initial = [task]) {
   const root = mkdtempSync(repo + '/state-'), lock = root + '/helm.lock', leases = new Map(), owners = new Map();
   writeFileSync(lock, '');
   const host = { root, identity: identity(root), lock: identity(lock), owners, authenticate: token => leases.get(token), permits: () => true };
-  const archive = (policy = observe(100).policy, judge = { model: sha('model'), policy: sha('rules') }) => {
+  const archive = (policy = firstObservation.policy, judge = { model: sha('model'), policy: sha('rules') }) => {
     const manifest = { roster, policy, judge }, cut = sha(manifest), file = root + '/bootstrap-' + cut;
     put(file, manifest);
     return { manifest, cut, file };
   };
   const bookPath = actor => root + '/book-' + hash(ownerKey(actor)) + '.json';
-  const path = bookPath(lead), read = (file = path) => JSON.parse(readFileSync(file));
+  const path = bookPath(lead), read = (file = path) => parse(readFileSync(file));
   const bind = (patch = {}, opener = host) => {
     const token = Symbol();
     leases.set(token, { ...lead, ...patch });
@@ -294,12 +330,12 @@ function fixture(initial = [task]) {
   const enroll = (rows, revision, actor = lead, binding) => bind(actor, offline(rows, revision, actor, binding)).read(actor.task);
   const write = (expected, row, patch) => bind({ approval: sha([expected, row]), ...patch }).write(expected, row);
   const act = (input = { kind: 'work' }, action = 'action', patch) => bind({ action, operation: input.kind,
-    turn: 'turn', grant: action, ...patch }).act(patch?.task ?? lead.task, action, input);
-  const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: lead.worker, protocol: 'v1',
-    enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(lead.task, reply, body);
+    turn: 'turn', grant: action, ...patch }).act(patch?.task ?? taskId, action, input);
+  const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: agent, protocol: 'v1',
+    enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(taskId, reply, body);
   const check = (input, request, patch = {}) => bind({ observation: sha(request ?? null), ...patch }, {
     ...reopen({ cut: archive(input.policy).cut }, ownerKey({ ...lead, ...patch })), observe: () => input,
-  }).check(patch.task ?? lead.task, request);
+  }).check(patch.task ?? taskId, request);
   return { host, archive, enroll, offline, reopen, read, get book() { return read(); }, get row() { return read().rows[0]; },
     get rev() { return read().revision; }, get bytes() { return readFileSync(path, 'utf8'); },
     path, bookPath, bind, write, act, stop, check };
@@ -309,112 +345,134 @@ const enrolledFixture = async (rows, revision) => {
   await f.enroll(rows, revision);
   return f;
 };
-for (const [name, prove] of Object.entries(cases)) test(name, { timeout: 5000 }, async t => {
+for (const [name, prove] of entries(cases)) test(name, { timeout: 5000 }, async t => {
   const f = fixture([Object.hasOwn(traces, name) ? shadowTask : task]);
   const intent = (id = 'action') => f.row.actions.find(action => action.id === id);
   const native = { runs: 0, lookup: () => undefined,
     async run(id, input) { const saved = intent(id); deepEqual([input, saved.digest],
     [saved.plan ?? saved.input, sha(saved.input)]); native.runs++; return native.effect?.(input); } };
-  f.host.native = () => Object.fromEntries(['run', 'lookup', 'target', 'gate', 'preservation', 'remove'].map(method =>
+  f.host.native = () => fromEntries(['run', 'lookup', 'target', 'gate', 'preservation', 'remove'].map(method =>
     [method, async (binding, ...args) => tag(binding, await native[method](
       ...(['run', 'lookup', 'remove'].includes(method) ? [binding.key[4]] : []), ...args))]));
   if (!Object.hasOwn(lifecycle, name)) await f.enroll();
   await prove({ f, act: f.act, candidates: () => f.book.rows.filter(row => row.kind === 'incident'), intent, native, t });
 });
-const otherTask = { ...shadowTask, id: 'task:other' };
+const otherId = 'task:other', otherTask = { ...shadowTask, id: otherId }, foreign = { ...approval, parent: otherId }, onOther = { task: otherId };
 test('same-task approval required to admit', async t => {
-  const foreign = { ...approval, parent: otherTask.id };
   const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
-  deepEqual([await original.write(1, foreign).catch(error => error.message), await original.write(1, foreign, { task: otherTask.id })],
+  deepEqual([await original.write(1, foreign).catch(error => error.message), await original.write(1, foreign, onOther)],
     ['scope unavailable', 2]);
   const certified = original.book;
   await f.enroll(certified.rows, certified.revision);
   deepEqual(f.book, certified);
-  const b = f.bind({ task: otherTask.id }), signed = { ...foreign, revision: 2, approver: lead.subject };
-  deepEqual([await b.read(approval.id), await f.bind().read(approval.id)], [signed, undefined]);
-  const native = f.host.native = t.mock.fn(), result = await f.check(observe(100), req);
+  const b = f.bind(onOther), signed = { ...foreign, revision: 2, approver: lead.subject };
+  deepEqual([await b.read(approvalId), await f.bind().read(approvalId)], [signed, undefined]);
+  const native = f.host.native = t.mock.fn(), result = await f.check(firstObservation, req);
   deepEqual([result.reason, result.grants, native.mock.callCount()], ['scope', [], 0]);
-  deepEqual(await b.read(approval.id), signed);
+  deepEqual(await b.read(approvalId), signed);
 });
 test('legacy import refuses an orphan and uncertified evidence before publication', async () => {
-  for (const row of [{ ...approval, parent: otherTask.id }, { ...question, parent: otherTask.id }, approval]) {
+  for (const row of [foreign, { ...question, parent: otherId }, approval]) {
     const f = fixture([shadowTask]);
-    await rejects(f.enroll([shadowTask, row], 1, lead, child => ({ ...lead, task: child.parent ?? task.id })),
+    await rejects(f.enroll([shadowTask, row], 1, lead, child => ({ ...lead, task: child.parent ?? taskId })),
       /unverified legacy owner|unverified legacy approval/);
     throws(f.read, { code: 'ENOENT' });
   }
+  const hold = 'awaiting copy review', note = 'copy reviewed';
+  const f = await enrolledFixture([task, { ...question, hold }]);
+  const readQuestion = () => f.bind().read(questionId);
+  equal((await readQuestion()).hold, hold);
+  equal(await f.write(1, { ...question, note }, worker), 2);
+  const edited = await readQuestion();
+  deepEqual([edited.note, edited.hold], [note, hold]);
 });
 test('caller, grant and scoped native receipt precede lookup and cached results', async () => {
-  const f = fixture(), a = f.act, input = { kind: 'work' }, action = 'work';
+  const f = fixture(), input = { kind: 'work' }, action = 'work';
+  const { bind, check, write, enroll, read, path, host } = f;
+  const act = actor => f.act(input, action, actor);
+  const proofApproval = { ...approval, declaration: proof };
   const b = { lead: 'other', subject: 'other', worker: 'second' }, project = { project: 'other-project', cwd: repo + '/clone' };
   git('clone', '-q', '--no-hardlinks', '--no-checkout', repo, project.cwd);
-  const replay = { role: 'replay', subject: 'scheduler', issuer: lead.subject }, worker = { role: 'worker', subject: task.owner };
+  const peerProject = { ...lead, ...project };
+  const replay = { role: 'replay', subject: 'scheduler', issuer: lead.subject };
   const runs = [], lookups = [];
   let lookup = () => undefined;
-  f.host.native = () => ({
+  host.native = () => ({
     run: binding => { runs.push(binding); return tag(binding, runs.length === 1 ? undefined : 'other receipt'); },
     lookup: binding => { lookups.push(binding); return lookup(binding); },
   });
-  await f.enroll();
-  const first = f.bind({ action, operation: input.kind, turn: 'turn', grant: action }), before = f.rev;
+  await enroll();
+  const first = bind({ action, operation: input.kind, turn: 'turn', grant: action }), before = f.rev;
   equal(await first.write(before, question), before + 1);
-  equal(await a(input, action), undefined);
-  await denied(a(input, action, { ...b, ...replay }));
+  equal(await act(), undefined);
+  await denied(act({ ...b, ...replay }));
   const other = { ...lead, ...b }, otherPath = f.bookPath(other);
-  await f.enroll([], 0, other);
-  equal(await f.bind(other).read(question.id), undefined);
-  await f.write(0, { ...shadowTask, owner: other.worker }, other);
+  await enroll([], 0, other);
+  equal(await bind(other).read(questionId), undefined);
+  await write(0, { ...shadowTask, owner: other.worker }, other);
   const saved = f.bytes;
-  for (const [row, patch] of [[{ ...question, parent: otherTask.id }, worker], [{ ...approval, parent: otherTask.id }], [task, worker],
+  for (const [row, patch] of [[{ ...question, parent: otherId }, worker], [foreign], [task, worker],
     [{ ...task, id: 'task:2' }],
-    [{ ...task, owner: 'other' }], [{ ...task, parent: task.id }], [{ ...question, owner: 'other' }]]) await denied(f.write(f.rev, row, patch));
-  for (const [row, patch] of [[{ ...approval, declaration: task.declaration }, worker], [approval],
-    [{ ...approval, declaration: task.declaration }, { approval: 'x' }],
-    [question, { role: 'reviewer' }]]) await rejects(f.write(f.rev, row, patch), /bound signer/);
-  await denied(a({ kind: 'retire' }, 'retire', worker));
-  await f.check(observe(100), null, { ...b, role: 'scheduler' });
-  for (const patch of [{ role: 'scheduler' }, { observation: 'x' }]) await denied(f.check(observe(100), req, patch));
-  await denied(f.bind({ observation: sha(null) }, { ...f.host, observe: () => observe(100) }).check(question.id, null));
-  const foreignBook = f.read(otherPath), registered = f.host.owners.get(ownerKey(lead));
+    [{ ...task, owner: 'other' }], [{ ...task, parent: taskId }], [{ ...question, owner: 'other' }]]) await denied(write(f.rev, row, patch));
+  for (const [row, patch] of [[proofApproval, worker], [approval],
+    [proofApproval, { approval: 'x' }],
+    [question, { role: 'reviewer' }]]) await rejects(write(f.rev, row, patch), /bound signer/);
+  await denied(f.act({ kind: 'retire' }, 'retire', worker));
+  await check(firstObservation, null, { ...b, role: 'scheduler' });
+  equal((await check(firstObservation, null)).reason, 'unknown-size');
+  const observing = observe => bind({ observation: sha(null) }, { ...host, observe });
+  const observer = observing(() => (observer.revoke(), firstObservation));
+  await denied(observer.check(taskId, null));
+  for (const patch of [{ role: 'scheduler' }, { observation: 'x' }]) await denied(check(firstObservation, req, patch));
+  await denied(observing(() => firstObservation).check(questionId, null));
+  const foreignBook = read(otherPath), registered = host.owners.get(ownerKey(lead));
   for (const cwd of ['linked-a', 'linked-b'].map(name => repo + '/' + name)) {
     git('worktree', 'add', '-q', '--detach', cwd);
     equal(git('-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'), repo + '/.git');
     registered.aliases.set(cwd, identity(cwd));
-    deepEqual(await f.bind({ cwd }).read(question.id), f.book.rows.find(row => row.id === question.id));
-    await denied(f.check(observe(100), null, { ...b, cwd, role: 'scheduler' }));
+    deepEqual(await bind({ cwd }).read(questionId), f.book.rows.find(row => row.id === questionId));
+    await denied(check(firstObservation, null, { ...b, cwd, role: 'scheduler' }));
   }
-  const duplicate = new Map(f.host.owners).set(ownerKey({ ...lead, ...project }), registered);
-  throws(() => f.bind({}, { ...f.host, owners: duplicate }), /ambiguous project registration/);
-  deepEqual([runs.length, lookups.length, f.bytes, f.read(otherPath)], [1, 0, saved, foreignBook]);
-  equal(await a(input, action, b), 'other receipt');
-  await f.enroll([task], 1, { ...lead, ...project });
-  equal(await a(input, action, project), 'other receipt');
-  deepEqual(runs.map(run => run.key), [lead, other, { ...lead, ...project }].map(actor => [actor.project, actor.lead, task.id, 'act', action]));
-  for (lookup of [() => tag(runs[1], 'foreign receipt'), binding => tag({ ...binding, key: [...binding.key, 'step'] }, 'wrong step')]) equal(await a(input,
-    action), undefined);
+  const register = key => bind({}, f.reopen(registered, key));
+  for (const owner of [[...ownerPair(lead), 'unused'], [lead.project, null]])
+    throws(() => register(stringify(owner)), /invalid owner registration/);
+  throws(() => register(ownerKey(peerProject)), /ambiguous project registration/);
+  deepEqual([runs.length, lookups.length, f.bytes, read(otherPath)], [1, 0, saved, foreignBook]);
+  equal(await act(b), 'other receipt');
+  await enroll([task], 1, peerProject);
+  equal(await act(project), 'other receipt');
+  deepEqual(runs.map(run => run.key), [lead, other, peerProject].map(actor => [...ownerPair(actor), taskId, 'act', action]));
+  for (lookup of [() => tag(runs[1], 'foreign receipt'), binding => tag({ ...binding, key: [...binding.key, 'step'] }, 'wrong step')]) equal(await act(), undefined);
   lookup = binding => tag(binding, null);
-  f.host.permits = () => false;
-  await denied(a(input, action));
+  host.permits = () => false;
+  await denied(act());
   lookup = binding => tag(binding, 'scoped receipt');
-  equal(await a(input, action, replay), 'scoped receipt');
+  equal(await act(replay), 'scoped receipt');
   const settled = f.bytes, counts = [runs.length, lookups.length];
   for (const patch of [{ ...replay, issuer: 'other' }, { turn: 'other' }, { operation: 'land' }, { grant: 'other' }, { legacy: 'old' }, worker,
-    { ...b, ...replay }, { task: otherTask.id }, { cwd: '/' }, { action: 'other' }])
-    await denied(a(input, action, patch));
-  equal(await a(input, action, replay), 'scoped receipt');
+    { ...b, ...replay }, onOther, { cwd: '/' }, { action: 'other' }])
+    await denied(act(patch));
+  equal(await act(replay), 'scoped receipt');
   first.revoke();
-  for (const retry of [() => first.read(question.id), () => first.act(task.id, action, input)]) await denied(retry);
-  deepEqual([f.rev, f.read(otherPath).revision, runs.length, lookups.length, f.bytes], [4, 4, ...counts, settled]);
-  fs.linkSync(f.path, f.path + '.alias');
-  await rejects(f.bind().read(task.id), /unverified file/);
-  fs.unlinkSync(f.path + '.alias');
-  fs.renameSync(f.path, f.path + '.saved');
-  await rejects(f.bind().read(task.id), { code: 'ENOENT' });
-  fs.renameSync(f.path + '.saved', f.path);
+  for (const retry of [() => first.read(questionId), () => first.act(taskId, action, input)]) await denied(retry);
+  deepEqual([f.rev, read(otherPath).revision, runs.length, lookups.length, f.bytes], [4, 4, ...counts, settled]);
+  const readFailure = error => rejects(bind().read(taskId), error);
+  for (const [file, error] of [[path, /unverified file/], [host.root + '/helm.lock', /host lock replaced/]]) {
+    const alias = file + '.alias', saved = file + '.saved';
+    fs.linkSync(file, alias);
+    await readFailure(error);
+    fs.unlinkSync(alias);
+    fs.renameSync(file, saved);
+    await readFailure({ code: 'ENOENT' });
+    fs.symlinkSync(saved, file);
+    await readFailure({ code: 'ELOOP' });
+    fs.unlinkSync(file);
+    fs.renameSync(saved, file);
+  }
 });
 test('legacy action uses only a certified original namespace', async () => {
   const f = fixture(), input = { kind: 'work' }, old = { id: 'old', digest: sha(input), input };
-  const grant = [lead.subject, lead.worker, 'work', 'turn', 'old', 'original-key'];
+  const grant = [lead.subject, agent, 'work', 'turn', 'old', 'original-key'];
   await f.enroll([{ ...task, actions: [old] }], 8, lead, () => ({ ...lead, action: () => grant }));
   const before = f.bytes, lookups = [];
   f.host.native = () => ({ lookup: binding => { lookups.push(binding); return tag(binding, 'recovered'); } });
@@ -430,12 +488,12 @@ test('legacy action uses only a certified original namespace', async () => {
 const cached = { ...resultHold, correction: null }, order = ['write', 'file-sync', 'rename', 'directory-sync'];
 const cuts = [['write', false], ['file-sync', false], ['rename', false], ['rename', true], ['directory-sync', true], ['failed-sync', true]];
 async function recovery(t, f, run, { old, next, result, replay = result }) {
-  const restore = () => old === undefined ? rmSync(f.path, { force: true }) : writeFileSync(f.path, old);
-  const read = () => fs.existsSync(f.path) ? f.bytes : undefined;
+  const { path } = f, restore = () => old === undefined ? rmSync(path, { force: true }) : writeFileSync(path, old);
+  const read = () => fs.existsSync(path) ? f.bytes : undefined;
   for (const [phase, survives] of cuts) {
     restore();
     const calls = [], syncFails = phase === 'failed-sync';
-    f.host.cut = (file, step) => { equal(file, f.path); calls.push(step);
+    f.host.cut = (file, step) => { equal(file, path); calls.push(step);
       if (syncFails && step === 'rename') mockOnce(t, 'fsyncSync', fd => { equal(fs.fstatSync(fd).isDirectory(), true); throw Error('fsync failed'); });
       if (step === phase) throw Error('writer lost');
     };
@@ -451,8 +509,8 @@ async function recovery(t, f, run, { old, next, result, replay = result }) {
 }
 function checkedStop(f, row, reply = 'reply', judge, turn = 'first') {
   const { cut, manifest, file } = f.archive(undefined, judge), body = 'HOLD until review.';
-  const evidence = { project: lead.project, lead: lead.lead, task: task.id, reply, issuer: lead.worker, config: cut, ...manifest.judge, turn, digest: sha(body),
-    records: [[task.id, row.revision, sha(row)]], receipts: ['a', 'b', 'c'].map(sha) };
+  const evidence = { project: lead.project, lead: lead.lead, task: taskId, reply, issuer: agent, config: cut, ...manifest.judge, turn, digest: sha(body),
+    records: [[taskId, row.revision, sha(row)]], receipts: ['a', 'b', 'c'].map(sha) };
   const stop = (text = body, patch, opener) => f.stop(reply, text, { enrollment: 'shadow', grant: evidence.turn, turn: evidence.turn, cut, roster, ...patch },
     opener);
   return { cut, manifest, file, reply, body, evidence, stop };
@@ -461,29 +519,29 @@ for (const mixed of [false, true]) test(mixed ? 'mixed archived configurations h
   'exact parent Stop and charges survive interrupted owner import', async t => {
   const shadow = { at: 100, cursor: 0, completed: 0, owned: { legacy: { account, after: 0, at: 99, remaining: 100 } } };
   let legacy = { revision: 1, rows: [{ ...shadowTask, shadow, revision: 1 }] }, delivery;
-  const f = fixture(), replies = mixed ? ['first',
+  const f = fixture(), { bind } = f, replies = mixed ? ['first',
     'second'].map(reply => checkedStop(f, legacy.rows[0], reply, { model: sha(reply), policy: sha('rules') })) : [checkedStop(f, legacy.rows[0])];
   const [{ body, stop, evidence: { turn: grant } }] = replies;
   const { helm: previous } = await import('data:text/javascript,' + encodeURIComponent(git('show', '2e2ca964a112cf3681ce4837af85576ed3b94627:src/helm.mjs')));
   const prior = previous({ read: () => legacy, write: (_, book) => { legacy = book; } }, f.path + '.parent', { checkedReply: () => delivery.evidence });
-  for (const expected of [resultHold, cached]) for (delivery of replies) deepEqual(await prior.stop(task.id, delivery.reply, body), expected);
+  for (const expected of [resultHold, cached]) for (delivery of replies) deepEqual(await prior.stop(taskId, delivery.reply, body), expected);
   const [row, capture] = legacy.rows, [judgment] = row.judgments;
   deepEqual([legacy.revision, ...row.judgments.map(entry => entry.grant)], [1 + replies.length, ...replies.map(() => undefined)]);
   const offline = (certified, patch) => f.offline(legacy.rows, legacy.revision, lead, record => ({ ...lead, task: record.parent ?? record.id,
     judgment: entry => certified && row.judgments.some(item => sha(entry) === sha(item)) ? grant : undefined }), patch);
-  const enroll = certified => f.bind(lead, offline(certified)).read(task.id);
+  const enroll = certified => bind(lead, offline(certified)).read(taskId);
   f.host.checkedReply = actor => replies.find(entry => entry.reply === actor.reply[0])?.evidence;
   if (mixed) {
     const source = offline(true, { history: new Map(replies.map(entry => [entry.cut, roster])) });
-    await rejects(f.bind(lead, source).read(task.id), /legacy book held/);
+    await rejects(bind(lead, source).read(taskId), /legacy book held/);
     for (const entry of replies) deepEqual(await entry.stop(body, {}, source), cached);
     await denied(stop(body, { grant: 'rebound' }, source));
   } else {
-    const imported = { ...row, judgments: [{ ...judgment, grant }] }, next = { owner: [lead.project, lead.lead], revision: 2, rows: [imported, capture] };
-    await recovery(t, f, () => enroll(true), { next: JSON.stringify(next), result: imported });
-    deepEqual([await f.bind().read(task.id), await stop(), await stop()], [imported, cached, cached]);
+    const imported = { ...row, judgments: [{ ...judgment, grant }] }, next = stringify({ owner: ownerPair(lead), revision: 2, rows: [imported, capture] });
+    await recovery(t, f, () => enroll(true), { next, result: imported });
+    deepEqual([await bind().read(taskId), await stop(), await stop()], [imported, cached, cached]);
     await denied(stop(body, { grant: 'rebound' }));
-    equal(f.bytes, JSON.stringify(next));
+    equal(f.bytes, next);
     rmSync(f.path);
     await rejects(enroll(false), /unverified legacy judgment/);
   }
@@ -491,26 +549,26 @@ for (const mixed of [false, true]) test(mixed ? 'mixed archived configurations h
 });
 test('shadow Stop commits checked capture and intent once', async t => {
   const f = await enrolledFixture();
-  const old = f.bytes, { body, reply, cut, manifest, file, evidence, stop } = checkedStop(f, f.row);
+  const old = f.bytes, { body, reply, cut, manifest, file, evidence, stop } = checkedStop(f, f.row), unbound = /unbound shadow reply/;
   let commits = 0;
-  await rejects(stop(), /unbound shadow reply/);
+  await rejects(stop(), unbound);
   equal(f.bytes, old);
   f.host.checkedReply = actor => ({ ...evidence, turn: actor.turn, digest: actor.reply[1] });
   await rejects(stop(body, { cut: undefined }), /unbound bootstrap/);
-  await rejects(stop(body, { protocol: 'other' }), /unbound shadow reply/);
+  await rejects(stop(body, { protocol: 'other' }), unbound);
   deepEqual(await stop(), resultHold);
   const next = f.bytes, { revision: capturedRevision, rows: [held, capture] } = f.book;
-  const key = turn => [lead.project, lead.lead, task.id, 'judge', turn, reply];
+  const key = turn => [...ownerPair(lead), taskId, 'judge', turn, reply];
   const intent = { key: key(evidence.turn), grant: evidence.turn, digest: sha(body), proof: structuredClone(evidence), reply: body, result: resultHold };
-  deepEqual(held, { ...JSON.parse(old).rows[0], revision: 2, hold: 'HOLD', judgments: [intent] });
+  deepEqual(held, { ...parse(old).rows[0], revision: 2, hold: 'HOLD', judgments: [intent] });
   deepEqual([capturedRevision, capture.revision, capture.kind, capture.state, capture.index, capture.span], [2, 2, 'incident', 'unresolved', 0, body]);
   await recovery(t, f, stop, { old, next, result: resultHold, replay: cached });
   f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
   await faulted(t, 'fsyncSync', () => { throw Error('observer sync failed'); }, () => rejects(stop(), /observer sync failed/));
   await rejects(stop('Changed'), /reply changed/);
   await denied(stop(body, { grant: 'other' }));
-  for (const [record, field, message] of [...Object.keys(evidence.receipts).map(index => [evidence.receipts, index, /evidence changed/]),
-    ...['config', 'model', 'policy', 'issuer'].map(field => [evidence, field, /unbound shadow reply/])]) {
+  for (const [record, field, message] of [...keys(evidence.receipts).map(index => [evidence.receipts, index, /evidence changed/]),
+    ...['config', 'model', 'policy', 'issuer'].map(field => [evidence, field, unbound])]) {
     const original = record[field];
     record[field] = sha('rebound');
     await rejects(stop(), message);
@@ -519,33 +577,35 @@ test('shadow Stop commits checked capture and intent once', async t => {
   put(file, { ...manifest, judge: { ...manifest.judge, model: sha('replacement') } });
   await rejects(stop(), /bootstrap digest changed/);
   put(file, manifest);
-  const replacement = f.archive(manifest.policy, { ...manifest.judge, model: sha('new model') });
-  await rejects(stop(body, { cut: replacement.cut }), /unbound bootstrap/);
+  const replacement = f.archive(manifest.policy, { ...manifest.judge, model: sha('new model') }), recut = { cut: replacement.cut };
+  await rejects(stop(body, recut), /unbound bootstrap/);
   const reopened = f.reopen({ cut: replacement.cut, history: new Map([[cut, roster]]) });
   deepEqual([await stop(body, {}, reopened), commits, f.bytes], [cached, 0, next]);
   Object.assign(evidence, replacement.manifest.judge, { config: replacement.cut });
-  await rejects(stop(body, { cut: replacement.cut }, reopened), /judge binding changed/);
+  await rejects(stop(body, recut, reopened), /judge binding changed/);
   evidence.turn = 'second';
-  deepEqual(await stop(body, { cut: replacement.cut }, reopened), resultHold);
+  deepEqual(await stop(body, recut, reopened), resultHold);
   const { revision, rows } = f.book, judgments = rows[0].judgments;
   deepEqual([commits, revision, rows.filter(row => row.kind === 'incident').length, judgments.length], [1, 3, 2, 2]);
   deepEqual([judgments[0], judgments[1].key], [intent, key('second')]);
 });
+const unavailable = { unavailable: true };
+const outcome = (entry, complete) => ({ config: entry.cut, ...entry.manifest.judge, complete });
 async function queueJudge(f, turn, judge) {
   const x = checkedStop(f, f.row, 'reply', judge, turn), host = f.reopen({ cut: x.cut });
   deepEqual(await x.stop(undefined, {}, { ...host, cut: undefined, checkedReply: () => x.evidence }), resultHold);
-  const bind = (patch, opener = host) => f.bind({ role: 'replay', subject: 'scheduler', issuer: lead.worker, operation: 'judge',
+  const bind = (patch, opener = host) => f.bind({ role: 'replay', subject: 'scheduler', issuer: agent, operation: 'judge',
     cut: x.cut, roster, turn, grant: turn, reply: [x.reply, sha(x.body)], ...patch }, { ...f.host, owners: opener.owners });
-  return { ...x, bind, judge: (...args) => bind(...args).judge(task.id, x.reply) };
+  return { ...x, bind, judge: (...args) => bind(...args).judge(taskId, x.reply) };
 }
 test('judge claims off-lock, recovers both interruptions and settles the archived cut once', { timeout: 5000 }, async () => {
-  const f = await enrolledFixture(), started = Promise.withResolvers(), proceed = Promise.withResolvers();
-  const a = await queueJudge(f, 'first'), value = { config: a.cut, ...a.manifest.judge, complete: false };
+  const f = await enrolledFixture(), { host } = f, started = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const a = await queueJudge(f, 'first'), value = outcome(a, false);
   const [initial] = f.row.judgments, { key, grant } = initial, lookups = [], submissions = [], cuts = ['directory-sync', 'write'];
-  const expected = { key, grant, digest: sha([key, a.body, Object.fromEntries(Object.entries(a.evidence).sort()), grant]) };
+  const expected = { key, grant, digest: sha([key, a.body, fromEntries(entries(a.evidence).sort()), grant]) };
   let receipt = null;
-  f.host.cut = (_, step) => { if (step === cuts[0]) throw Error('worker lost at ' + cuts.shift()); };
-  f.host.native = () => ({ lookup: binding => { lookups.push(binding); return tag(binding, receipt); }, async submitOnce(binding, input) {
+  host.cut = (_, step) => { if (step === cuts[0]) throw Error('worker lost at ' + cuts.shift()); };
+  host.native = () => ({ lookup: binding => { lookups.push(binding); return tag(binding, receipt); }, async submitOnce(binding, input) {
     submissions.push([binding, input]);
     started.resolve();
     await proceed.promise;
@@ -561,55 +621,55 @@ test('judge claims off-lock, recovers both interruptions and settles the archive
   equal(await b.judge(), undefined);
   proceed.resolve();
   await rejects(active, /worker lost at write/);
-  f.host.beforeWrite = () => { receipt.complete = true; };
-  const replay = a.bind({}, rotated), observed = await replay.judge(task.id, a.reply), before = f.bytes;
+  host.beforeWrite = () => { receipt.complete = true; };
+  const replay = a.bind({}, rotated), rejudge = () => replay.judge(taskId, a.reply), observed = await rejudge(), before = f.bytes;
   deepEqual([observed, receipt.complete, lookups, submissions], [value, true, [expected, expected], [[expected, { reply: a.body, proof: a.evidence }]]]);
-  deepEqual([await replay.judge(task.id, a.reply), f.bytes], [value, before]);
+  deepEqual([await rejudge(), f.bytes], [value, before]);
   for (const patch of [{ grant: 'rebound' }, { operation: 'act' }]) await denied(a.judge(patch, rotated));
   replay.revoke();
-  await denied(replay.judge(task.id, a.reply));
-  deepEqual(await b.judge(), { unavailable: true });
+  await denied(rejudge());
+  deepEqual(await b.judge(), unavailable);
   deepEqual([f.rev, f.row.hold, f.row.judgments.map(entry => entry.outcome), lookups.length, submissions.length],
-    [7, 'HOLD', [value, { unavailable: true }], 3, 1]);
+    [7, 'HOLD', [value, unavailable], 3, 1]);
 });
 test('judge timeout retains the worker slot and never accepts late evidence', async t => {
-  const f = await enrolledFixture(), late = Promise.withResolvers(), signals = [];
+  const f = await enrolledFixture(), late = Promise.withResolvers(), signals = [], { timers } = t.mock;
   const a = await queueJudge(f, 'first'), b = await queueJudge(f, 'second'), c = await queueJudge(f, 'third');
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  timers.enable({ apis: ['setTimeout', 'Date'] });
   t.mock.method(performance, 'now', Date.now);
   f.host.native = () => ({ lookup(binding, abort) {
-    if (signals.push(abort) === 1) { t.mock.timers.tick(1000); return late.promise.then(() => tag(binding, null)); }
-    t.mock.timers.setTime(Date.now() + (signals.length === 2 ? 1000 : 1001));
-    return tag(binding, { config: b.cut, ...b.manifest.judge, complete: true });
+    if (signals.push(abort) === 1) { timers.tick(1000); return late.promise.then(() => tag(binding, null)); }
+    timers.setTime(Date.now() + (signals.length === 2 ? 1000 : 1001));
+    return tag(binding, outcome(b, true));
   } });
-  deepEqual(await a.judge(), { unavailable: true });
+  deepEqual(await a.judge(), unavailable);
   deepEqual([signals[0].aborted, await b.judge(), f.rev, signals.length], [true, undefined, 6, 1]);
   const before = f.bytes;
   late.resolve();
-  deepEqual([await a.judge(), f.bytes, signals.length], [{ unavailable: true }, before, 1]);
+  deepEqual([await a.judge(), f.bytes, signals.length], [unavailable, before, 1]);
   for (const [entry, revision, aborted] of [[b, 8, [true, false]], [c, 10, [true, false, false]]])
     deepEqual([await entry.judge(), f.rev, signals.map(signal => signal.aborted)],
-      [{ unavailable: true }, revision, aborted]);
+      [unavailable, revision, aborted]);
 });
 test('judge captures a synchronous receipt before provider microtask reuse', async t => {
   const f = await enrolledFixture(), a = await queueJudge(f, 'first');
-  const verdict = { config: a.cut, ...a.manifest.judge, complete: true }, value = { ...verdict };
+  const verdict = outcome(a, true), value = { ...verdict };
   const lookup = t.mock.fn(binding => { queueMicrotask(() => value.complete = false); return tag(binding, value); });
   const submitOnce = t.mock.fn(), cut = f.host.cut = t.mock.fn();
   f.host.native = () => ({ lookup, submitOnce });
-  const reader = a.bind(), result = await reader.judge(task.id, a.reply), bytes = f.bytes, { revision, rows: [row] } = f.book;
-  deepEqual([result, row.judgments[0].outcome, await reader.judge(task.id, a.reply)], [verdict, verdict, verdict]);
+  const reader = a.bind(), result = await reader.judge(taskId, a.reply), bytes = f.bytes, { revision, rows: [row] } = f.book;
+  deepEqual([result, row.judgments[0].outcome, await reader.judge(taskId, a.reply)], [verdict, verdict, verdict]);
   deepEqual([revision, row.hold, f.bytes, value.complete, lookup.mock.callCount(), submitOnce.mock.callCount(),
     cut.mock.calls.map(call => call.arguments[1])], [4, 'HOLD', bytes, false, 1, 0, [...order, ...order]]);
 });
 const world = (journal, now, until = now) => {
   const seen = journal.filter(row => (row[5] ?? row[2]) <= until), open = new Map(seen.map(([id, kind, at]) => [id, kind === 'session_started' ? at : null]));
-  return observe(now, [...open].map(([id, from]) => from === null ? { id, account_id: account, availability: 'stopped' } : running(id, from)), seen);
+  return observe(now, [...open].map(([id, from]) => from === null ? stoppedSession(id) : running(id, from)), seen);
 };
 const pair = async (rate = 360) => {
   const first = { ...shadowTask, declaration: { ...shadowTask.declaration, rateReview: { id: 'bound', rate } } }, f = await enrolledFixture([first, otherTask]);
   await f.write(1, { ...approval, declaration: first.declaration });
-  await f.write(2, { ...approval, parent: otherTask.id }, { task: otherTask.id });
+  await f.write(2, foreign, onOther);
   return f;
 };
 async function play(journal, steps, last, mask, { slots, rate, books } = {}) {
@@ -618,7 +678,7 @@ async function play(journal, steps, last, mask, { slots, rate, books } = {}) {
   const poll = async (now, sid, index, until) => {
     const input = world(journal, now, until), saved = f.bytes;
     if (slots) input.policy.slots = slots;
-    const result = await f.check(input, sid && request(sid), { task: [task.id, otherTask.id][index] });
+    const result = await f.check(input, sid && request(sid), { task: [taskId, otherId][index] });
     if (result.spent === null) equal(f.bytes, saved);
     return result;
   };
@@ -635,112 +695,79 @@ async function play(journal, steps, last, mask, { slots, rate, books } = {}) {
   if (books) equal(f.book.rows.some(row => 'owned' in row.shadow), spent.includes(null));
   return [...spent, reason];
 }
-const [a1, a2] = [start('a', 110), stop('a', 120)];
-const late = [a1, a2, [...start('a', 125), 'claude', 505], [...stop('a', 128), 'claude', 505]];
-const claim = (at, after, remaining, extra) => ({ account, at, after, remaining, ...extra });
-const book = (at, cursor, completed, owned, row = shadowTask, size = 100) => ({ ...row, declaration: { ...row.declaration, size },
-  shadow: { at, cursor, completed, owned: { a: owned } } });
+const admitA = [100, 'a', 0], stopA = stop(130), admitB = [120, 'b', 1];
+const late = [...closed, [...start(125), 'claude', 505], [...stop(128), 'claude', 505]];
+const book = (at, cursor, completed, [granted, after, remaining, extra], row = shadowTask, size = 100) => ({ ...row, declaration: { ...row.declaration, size },
+  shadow: { at, cursor, completed, owned: { a: { account, at: granted, after, remaining, ...extra } } } });
 const clockRows = {
-  'A-F1 restart spend is poll-invariant': {
-    journal: [a1, a2, start('a', 130)], steps: [[100, 'a', 0], 125, 135, 150], last: 150, expected: [30, 0],
-  },
-  'C-F1 handoff keeps the former owner interval': {
-    journal: [a1, stop('a', 200), start('a', 220)], steps: [[100, 'a', 0], 205, [210, 'a', 1], 225], last: 230, expected: [90, 10],
-  },
-  'B-F2 reused id never revives the former owner': {
-    journal: [a1, stop('a', 130), start('a', 140)], steps: [[100, 'a', 0], 120, [135, 'a', 1], 145], last: 150, expected: [20, 10],
-  },
-  'D-F2 running incumbent holds the slot for any requester': {
-    journal: [a1], steps: [[100, 'a', 0], 115, [120, 'b', 1]], last: 125, expected: [15, 0, 'reservation'], options: { slots: 1 },
-  },
-  'D-F2 pending grant holds its slot until the task ends': {
-    journal: [], steps: [[100, 'a', 0], [120, 'b', 1], 'drop', [130, 'b', 1]], last: 140, expected: [0, 0, 'admit'], options: { slots: 1 },
-  },
-  'A-F2 mixed rates price each incumbent': {
-    journal: [a1], steps: [[100, 'a', 0], [120, 'b', 1]], last: 125, expected: [15, 0, 'pacing'], options: { rate: 720.5 },
-  },
-  'RV-1 clock behind the last accepted check refuses': {
-    journal: [a1], steps: [[100, 'a', 0], [150, null, 0], [140, null, 0]], last: 150, expected: [40, 0, noClock],
-  },
-  'a forward-stepped grant keeps every second and refuses its task after the clock steps back': {
-    journal: late, steps: [[500, 'a', 0], [130, null, 0, 600]], last: 600, expected: [3, 0, noClock],
-  },
-  'a forward-stepped grant refuses only its sid, never a fresh one': {
-    journal: late, steps: [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], last: 600, expected: [3, 0, 'reservation'],
-  },
-  'B-F1 a consistent replay is not charged twice': {
-    journal: [a1, stop('a', 130)], steps: [], last: 150, expected: [20], options: { books: [book(135, 2, 20, claim(100, 0, 80, { released: true }))] },
-  },
-  'C-F2 a partial legacy history refuses': {
-    journal: [a1], steps: [], last: 150, expected: [null], options: { books: [book(120, 5, 0, claim(100, 5, 100))] },
-  },
-  'D-F1 a seeded completed total above the replayed closed spend refuses': {
-    journal: [a1, stop('a', 130)], steps: [], last: 150, expected: [null],
-    options: { books: [book(135, 2, 50, claim(100, 0, 50, { released: true }))] },
-  },
-  'a lost total above the replayed spend refuses': {
-    journal: [a1], steps: [], last: 150, expected: [null], options: { books: [book(135, 1, 0, claim(100, 0, 0))] },
-  },
-  'RV-2 a re-granted sid with open time above the lost interval refuses': {
-    journal: [start('a', 10), stop('a', 70), start('a', 110), stop('a', 250)], steps: [], last: 300, expected: [null],
-    options: { books: [book(200, 3, 60, claim(100, 2, 940), shadowTask, 1000)] },
-  },
-  'a transfer splits one running incarnation at the grant': {
-    journal: [a1], steps: [], last: 250, expected: [90, 50],
-    options: { books: [book(150, 1, 0, claim(100, 0, 90)), book(210, 1, 0, claim(200, 1, 100), otherTask)] },
-  },
-  'an account without boundaries refuses even a closed run': {
-    journal: [a1, a2], steps: [], last: 150, expected: [null], options: { books: [book(135, 2, 0, claim(100, 0, 100, { account: codex }))] },
-  },
+  'A-F1 restart spend is poll-invariant': [[...closed, start(130)], [admitA, 125, 135, 150], 150, [30, 0]],
+  'C-F1 handoff keeps the former owner interval': [[a1, stop(200), start(220)], [admitA, 205, [210, 'a', 1], 225], 230, [90, 10]],
+  'B-F2 reused id never revives the former owner': [[a1, stopA, start(140)], [admitA, 120, [135, 'a', 1], 145], 150, [20, 10]],
+  'D-F2 running incumbent holds the slot for any requester': [history, [admitA, 115, admitB], 125, [15, 0, 'reservation'], { slots: 1 }],
+  'D-F2 pending grant holds its slot until the task ends': [[], [admitA, admitB, 'drop', [130, 'b', 1]], 140, [0, 0, 'admit'], { slots: 1 }],
+  'A-F2 mixed rates price each incumbent': [history, [admitA, admitB], 125, [15, 0, 'pacing'], { rate: 720.5 }],
+  'RV-1 clock behind the last accepted check refuses': [history, [admitA, [150, null, 0], [140, null, 0]], 150, [40, 0, noClock]],
+  'a forward-stepped grant keeps every second and refuses its task after the clock steps back': [late, [[500, 'a', 0], [130, null, 0, 600]], 600, [3, 0, noClock]],
+  'a forward-stepped grant refuses only its sid, never a fresh one': [late, [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], 600, [3, 0, 'reservation']],
+  'B-F1 a consistent replay is not charged twice': [[a1, stopA], [], 150, [20], { books: [book(135, 2, 20, [100, 0, 80, { released: true }])] }],
+  'C-F2 a partial legacy history refuses': [history, [], 150, [null], { books: [book(120, 5, 0, [100, 5, 100])] }],
+  'D-F1 a seeded completed total above the replayed closed spend refuses': [[a1, stopA], [], 150, [null], { books: [book(135, 2, 50, [100, 0, 50, { released: true }])] }],
+  'a lost total above the replayed spend refuses': [history, [], 150, [null], { books: [book(135, 1, 0, [100, 0, 0])] }],
+  'RV-2 a re-granted sid with open time above the lost interval refuses': [[start(10), stop(70), a1, stop(250)], [], 300, [null], { books: [book(200, 3, 60, [100, 2, 940], shadowTask, 1000)] }],
+  'a transfer splits one running incarnation at the grant': [history, [], 250, [90, 50], { books: [book(150, 1, 0, [100, 0, 90]), book(210, 1, 0, [200, 1, 100], otherTask)] }],
+  'an account without boundaries refuses even a closed run': [closed, [], 150, [null], { books: [book(135, 2, 0, [100, 0, 100, { account: codex }])] }],
 };
 test('admission clock rows hold under every poll order', { timeout: 60000 }, async () => {
-  for (const [name, { journal, steps, last, expected, options }] of Object.entries(clockRows)) {
+  for (const [name, [journal, steps, last, expected, options]] of entries(clockRows)) {
     for (let mask = 0; mask < 1 << steps.filter(step => typeof step === 'number').length; mask++) {
       deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, name + ' ' + mask);
     }
   }
 });
 test('stale snapshots undercount by at most the freshness window', async () => {
-  const f = await pair(), journal = [a1, a2, start('a', 135)], stale = (observed, now) => ({ ...world(journal, observed), now });
-  await f.check(world(journal, 100), request('a'));
-  const lagging = await f.check(stale(130, 160), null), late = await f.check(stale(129, 160), null);
+  const { check } = await pair(), journal = [...closed, start(135)], stale = (observed, now) => ({ ...world(journal, observed), now });
+  await check(world(journal, 100), req);
+  const lagging = await check(stale(130, 160), null), late = await check(stale(129, 160), null);
   deepEqual([lagging.spent, late.reason], [10, noClock]);
 });
 test('the roster must agree with the open run, and each sid keeps event order', async () => {
-  const f = await pair();
-  await f.check(world([], 100), request('a'));
-  const spent = async (journal, patch) => {
+  const { check } = await pair();
+  await check(firstObservation, req);
+  for (const [journal, patch, expected] of [
+    [history, {}, 15], [history, { account_id: alternate }, null], [history, { active_since: 111 }, null],
+    [[['a', 'turn_started', 115], a1], {}, null], [closed, {}, 10],
+    [closed, { availability: 'running', active_since: 110 }, null],
+    [closed, { availability: 'running', account_id: alternate }, null],
+  ]) {
     const input = world(journal, 125);
     Object.assign(input.state.result.sessions[0], patch);
-    return (await f.check(input, null)).spent;
-  };
-  deepEqual(await spent([a1], {}), 15);
-  deepEqual(await spent([a1], { account_id: alternate }), null);
-  deepEqual(await spent([a1], { active_since: 111 }), null);
-  deepEqual(await spent([['a', 'turn_started', 115], a1], {}), null);
-  deepEqual(await spent([a1, a2], {}), 10);
-  deepEqual(await spent([a1, a2], { availability: 'running', active_since: 110 }), null);
-  deepEqual(await spent([a1, a2], { availability: 'running', account_id: alternate }), null);
+    deepEqual((await check(input, null)).spent, expected);
+  }
   const input = observe(125, [running('a', 110)], [a1, ['a', 'turn_started', 130]]);
-  deepEqual((await f.check(input, null)).spent, null);
+  deepEqual((await check(input, null)).spent, null);
 });
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
 test('slots and sids are read from every registered owner book', async () => {
   const f = await pair(), shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], resets: {}, stop: null };
   await f.enroll([{ ...shadowTask, shadow }], 1, peer);
-  const ask = async (id, slots) => (await f.check(Object.assign(world([], 100), slots && { policy: { ...world([], 100).policy, slots } }), request(id))).reason;
+  const ask = async (id, slots) => {
+    const input = world([], 100);
+    if (slots) input.policy.slots = slots;
+    return (await f.check(input, request(id))).reason;
+  };
   deepEqual([await ask('z'), await ask('b', 1), await ask('b')], ['reservation', 'reservation', 'admit']);
 });
 test('an unimported peer, an unregistered book file or a corrupt peer book refuses the clock', async () => {
-  const f = await pair(), reason = async () => (await f.check(world([], 100), request('b'))).reason;
-  f.offline([], 0, peer);
-  f.host.owners.set(ownerKey(peer), { ...f.host.owners.get(ownerKey(peer)), offlineImport: () => ({ revision: 0, rows: [] }) });
+  const f = await pair(), reason = async () => (await f.check(firstObservation, nextRequest)).reason;
+  const key = ownerKey(peer);
+  f.host.owners.set(key, f.offline([], 0, peer).owners.get(key));
   deepEqual(await reason(), noClock);
   await f.enroll([], 0, peer);
-  deepEqual(await reason(), 'admit');
-  writeFileSync(f.bookPath(peer), '{');
+  deepEqual([await reason(), (await f.check(firstObservation, null, peer)).reason], ['admit', 'unknown-task']);
+  const path = f.bookPath(peer), saved = readFileSync(path);
+  writeFileSync(path, '{');
   deepEqual(await reason(), noClock);
-  writeFileSync(f.bookPath(peer), JSON.stringify({ owner: [peer.project, peer.lead], revision: 0, rows: [] }));
+  writeFileSync(path, saved);
   writeFileSync(f.host.root + '/book-' + '0'.repeat(64) + '.json', '{}');
   deepEqual(await reason(), noClock);
 });

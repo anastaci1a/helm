@@ -186,7 +186,6 @@ function admission(task, rows, { now, request: { id, account, scope }, source, s
 }
 async function check(id, input, { rows, records, save, stageOnce }, peers) {
   const task = rows.get(id);
-  if (task?.kind !== 'task') return { reason: 'unknown-task' };
   const { now, request, policy } = input;
   const previous = task.shadow ?? {};
   const { size, accounts } = task.declaration;
@@ -207,7 +206,7 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
   for (const { id, account } of own) {
     const at = openRun(runs.get(id))?.idle, session = sessions.find(row => row.id === id);
     if (session?.activity !== 'idle' || !['idle', 'turn_ended'].includes(session.live_activity?.state) || !may(task, ['running']) ||
-        !Number.isFinite(at) || !Number.isFinite(policy?.stallSeconds) || now - at < policy.stallSeconds ||
+        !Number.isFinite(at) || now - at < policy.stallSeconds ||
         [...windows(account).values()].some(window => !window || exhausted(window))) continue;
     stageOnce(entries, incident(task, ['stall', id, at], { reason: 'stall', session: id, at }));
   }
@@ -224,9 +223,9 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
 }
 export function landingEvidence(d, hull, base, tree) {
   if (hull?.verdict !== 'pass' || !treeMatches(hull.base, base, true) || !treeMatches(hull.candidate, tree, true) ||
-      !Array.isArray(hull.paths) || !Array.isArray(d.paths) || Object.getPrototypeOf(hull.deltas ?? []) !== Object.prototype ||
+      !Array.isArray(d.paths) || Object.getPrototypeOf(hull.deltas ?? []) !== Object.prototype ||
       !hull.paths.every(path => path !== '.hull/score.json' && d.paths.includes(path))) return false;
-  if (!Object.keys(hull.deltas).length || !Array.isArray(d.components) || !d.components.every(name => Object.hasOwn(hull.deltas, name))) return false;
+  if (!Object.keys(hull.deltas).length || !d.components.every(name => Object.hasOwn(hull.deltas, name))) return false;
   return Object.entries(hull.deltas).every(([name, delta]) =>
       ['total', 'production', 'tests'].every(key => Number.isSafeInteger(delta?.[key]) &&
         (d.components.includes(name) ? delta[key] <= (d.positive?.[name]?.[key] ?? 0) : delta[key] === 0)));
