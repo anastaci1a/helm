@@ -33,7 +33,6 @@ const text = value => typeof value === 'string' && Boolean(value);
 const requireThat = (allowed, message = 'scope unavailable') => { if (!allowed) throw Error(message); };
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
 const ordered = (...values) => values.every((value, i) => Number.isFinite(value) && (i === 0 || values[i - 1] <= value));
-const fresh = (at, now, limit) => ordered(at, now) && now - at <= limit;
 const positive = value => Number.isFinite(value) && value > 0;
 const hasBoundaries = account => typeof account === 'string' && account.startsWith('claude:');
 const exhausted = window => window?.used_percent === 100;
@@ -54,27 +53,34 @@ const incident = (task, identity, evidence) => ({
 });
 function meter({ usage, now }, account, name) {
   const window = usage?.result?.accounts?.find?.(row => row.account_id === account)?.meter?.windows?.[name];
-  if (valid(windowShape, window) && fresh(window.observed_at, now, 120) &&
-      window.cycle_started_at <= window.observed_at && now < window.resets_at && ordered(0, window.used_percent, 100)) return window;
+  if (valid(windowShape, window) && window.current === true && ordered(window.observed_at, now) &&
+      window.cycle_started_at <= window.observed_at && ordered(0, window.used_percent, 100)) return window;
 }
 const openRun = list => list.at(-1)?.end === undefined ? list.at(-1) : undefined;
-const mark = (history, n) => history[n - 1] && [history[n - 1].seq, history[n - 1].session_id, history[n - 1].at];
+const mark = (history, n, event = history[n - history[0]?.seq]) => event && [event.seq, event.session_id, event.at];
 const terminal = row => ['landed', 'closed', 'dropped'].includes(row.state);
 function incarnations(history, sids, observed) {
   const runs = new Map([...sids].map(id => [id, []])), last = new Map();
-  for (const { session_id: id, provider, kind, at, seq, detail } of history) {
-    const list = runs.get(id), open = list && openRun(list);
+  for (const { session_id: id, provider, kind, at, seq, detail, source } of history) {
+    const list = runs.get(id), open = list && openRun(list), window = [detail?.start, detail?.start_latest];
     if (!list) continue;
-    if (provider !== 'claude' || !ordered(at, observed) || at < (last.get(id) ?? at)) return;
+    if (provider !== 'claude') return;
+    if (source === 'supervisor') {
+      if (kind === 'run_started' && (open?.window || !ordered(...window))) return;
+      if (kind === 'run_started') open ? open.window = window : list.push({ start: window[0], window, seq });
+      else if (kind === 'run_ended' && open) open.end = at;
+      continue;
+    }
+    if (!ordered(at, observed) || at < (last.get(id) ?? at)) return;
     last.set(id, at);
     if (open) open.idle = ['session_started', 'session_ended', 'turn_started', 'compacted'].includes(kind) ? undefined :
       ['idle', 'turn_completed'].includes(kind) ? open.idle ?? at : open.idle;
     if (kind === 'session_started' && !['compact', 'clear'].includes(detail?.source)) {
-      if (!['startup', 'resume'].includes(detail?.source) || open) return;
-      list.push({ start: at, seq });
+      if (!['startup', 'resume'].includes(detail?.source) || open?.hook) return;
+      open ? open.hook = true : list.push({ start: at, hook: true, seq });
     } else if (kind === 'session_ended' && detail?.reason !== 'clear') {
-      if (!['prompt_input_exit', 'logout'].includes(detail?.reason) || !open) return;
-      open.end = at;
+      if (!['prompt_input_exit', 'logout'].includes(detail?.reason) || !(open ?? list.at(-1)?.window)) return;
+      if (open) open.end = at;
     }
   }
   return runs;
@@ -96,22 +102,29 @@ function spend(grants, runs, t, closed) {
   }
   return total;
 }
-// Interim entry: complete history from seq 1 (length === cursor, contiguous) is the completeness test.
-// A run is identified by sid, start time and account, and Codex is refused, until the certified run table ships.
+// Interim entry: the completeness test is a contiguous retained history through the cursor holding every live grant's mark, with no
+// dropped run event and no uncovered run interval after a grant. A run is identified by sid, hook start or SR-1 start window and account.
 function clock(books, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history } = events?.result ?? {};
   const observed = snapshot?.observed_at;
-  if (snapshot?.fresh !== true || !fresh(observed, now, 30) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
-      !Array.isArray(history) || history.length !== cursor || !Array.isArray(sessions) || history.some((event, index) => event.seq !== index + 1)) return;
+  if (snapshot?.fresh !== true || snapshot.current !== true || !ordered(observed, now) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
+      !Array.isArray(history) || (history.at(-1)?.seq ?? 0) !== cursor || !Array.isArray(sessions) || events.result.cut?.dropped !== null ||
+      history.some((event, index) => event.seq !== index + history[0].seq)) return;
   const grants = books.flat().flatMap(row => (row.shadow?.grants ?? Object.entries(row.shadow?.owned ?? {}).map(([id, claim]) =>
-    ({ id, account: claim.account, at: claim.at, cut: { cursor: claim.after, event: mark(history, claim.after) } }))).map(grant => ({ ...grant, row })));
+    ({ id, account: claim.account, at: claim.at, cut: { cursor: claim.after, event: mark(history, claim.after) } }))).map(grant => ({ ...grant, row }))
+    .filter(({ id, row }) => !terminal(row) || sessions.some(session => session.id === id && session.availability !== 'stopped')));
+  const gaps = events.result.cut?.open_gaps;
+  if (!Array.isArray(gaps) || [...gaps, ...history.filter(event => event.kind === 'run_gap').map(event => event.detail)].some(gap => gap?.covered_by == null &&
+      grants.some(grant => (gap?.session_id == null ? (gap?.account_id ?? grant.account) === grant.account : gap.session_id === grant.id) &&
+        !ordered(gap?.to, grant.at)))) return;
   const runs = incarnations(history, new Set(grants.map(grant => grant.id)), observed);
   const latest = new Map(grants.sort(byCut).map(grant => [grant.id, grant]));
-  if (!runs || !grants.every(({ account, cut }) => hasBoundaries(account) && cut?.cursor <= history.length && same(cut.event, mark(history, cut.cursor))) ||
+  if (!runs || !grants.every(({ account, cut }) => hasBoundaries(account) && ordered((history[0]?.seq ?? 1) - 1, cut?.cursor, cursor) && same(cut.event, mark(history, cut.cursor))) ||
       ![...runs].every(([id, list]) => {
         const open = openRun(list), session = sessions.find(row => row.id === id);
-        return open ? session?.availability === 'running' && session.active_since === open.start && session.account_id === latest.get(id).account :
+        return open ? session?.availability === 'running' && session.account_id === latest.get(id).account &&
+          (session.active_since === open.start || ordered(open.window?.[0], session.active_since, open.window?.[1])) :
           !session || session.availability === 'stopped';
       })) return;
   const legacy = previous.owned && Object.values(previous.owned);
@@ -134,53 +147,32 @@ const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
 const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
   decision.state === 'approved' && same(decision.declaration, task.declaration);
-function admission(task, rows, { now, request: { id, account, scope }, source, state, policy, running, resetReceipts },
-  claims, latest, left, remaining, windows, resets, records) {
+function admission(task, rows, { now, pricedAt = now, request: { id, account, scope }, source, state, policy },
+  claims, latest, remaining, windows) {
   const { declaration } = task;
   if (!may(task, ['declared', 'running'])) return 'held';
   if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !same(scope, declaration.scope)) return 'scope';
-  if (!declaration.tree || !declaration.target || source?.target !== declaration.target ||
+  if (declaration.tree !== undefined && (!declaration.target || source?.target !== declaration.target ||
       source.hull?.verdict !== 'pass' || !treeMatches(source.hull.candidate, declaration.tree) ||
-      !treeMatches(source.hull.base, source.target) || !checksPassed(source.gate, declaration.sha, declaration.checks)) return 'evidence';
+      !treeMatches(source.hull.base, source.target) || !checksPassed(source.gate, declaration.sha, declaration.checks))) return 'evidence';
   if (!/^[a-z0-9][\w-]*$/i.test(id ?? '') || claims.has(id) || !Number.isInteger(policy?.slots) ||
       claims.size >= policy.slots || remaining <= 0 || latest.get(id)?.at >= now ||
       state.result.sessions.some(session => session.id === id && session.availability !== 'stopped')) return 'reservation';
-  const { band, internal_reset_epoch: plan, resets_left, windows: pacing } = policy.accounts?.[account] ?? {};
+  const pacing = policy.accounts?.[account]?.windows;
   const { id: review, rate } = declaration.rateReview ?? {};
-  if (!windows?.size || !review || !positive(rate)) return 'unknown-policy';
+  if (!windows?.size || !review || !positive(rate) || !ordered(pricedAt, now)) return 'unknown-policy';
   if ([...windows.values()].includes(undefined)) return 'unknown-window';
-  const weekly = windows.get('seven_day');
-  const receipt = resetReceipts?.[account];
-  const intents = records.map(row => row.shadow?.resets?.[account]).filter(Boolean);
-  if (intents.some(intent => !intent.confirmed && (receipt?.at !== intent.at || receipt.account_id !== account ||
-      !['reset', 'alreadyRedeemed'].includes(receipt.outcome) || !weekly ||
-      weekly.cycle !== receipt.cycle || weekly.cycle === intent.cycle))) return 'reset-unconfirmed';
-  if (resets[account]) resets[account].confirmed = true;
-  if (plan != null && !ordered(now, plan)) return 'plan-missed';
-  if (now === plan) return exhausted(weekly) && resets_left?.seven_day > 0 &&
-    !intents.some(intent => intent.at === plan) ? 'reset-due' : 'reset-ineligible';
   if ([...windows.values()].some(exhausted)) return 'exhausted';
-  const priced = row => ({ remaining: left(row), rate: row.declaration?.rateReview?.id && row.declaration.rateReview.rate });
-  const work = new Map([[id, { remaining, rate }],
-    ...[...claims].flatMap(([session, grant]) => grant.account === account ? [[session, priced(grant.row)]] : [])]);
-  const active = (running ?? []).filter(session => session.account_id === account);
-  if (active.some(({ id, remaining, rate }) => !text(id) || !ordered(0, remaining) ||
-      (work.has(id) && rate !== undefined && rate !== work.get(id).rate))) return 'unknown-policy';
-  for (const { id, remaining, rate } of active)
-    work.set(id, { remaining: Math.max(work.get(id)?.remaining ?? 0, remaining), rate: Math.max(work.get(id)?.rate ?? 0, rate ?? 0) });
-  if (state.result.sessions.some(row => row.availability === 'running' && (!text(row.account_id) || (row.account_id === account && !work.has(row.id)))) ||
-      [...work.values()].some(row => !positive(row.rate) || !ordered(0, row.remaining))) return 'unknown-policy';
-  if (!Array.isArray(band) || band.length !== 2 || !band.every(Number.isFinite) || band[0] < 0 || band[1] < band[0]) return 'unknown-policy';
   let underuse = false;
   for (const [name, window] of windows) {
     const pace = pacing?.[name];
-    if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent) ||
-        !positive(pace.quota) || !Number.isFinite(pace.until)) return 'unknown-policy';
-    const horizon = Math.min(pace.until, window.resets_at, name === 'seven_day' ? plan ?? Infinity : Infinity) - now;
+    if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent) || !ordered(0, pace.gross) ||
+        pace.edges?.length !== 2 || ![...pace.edges, pace.until].every(Number.isFinite)) return 'unknown-policy';
+    const horizon = pace.until - now;
     if (horizon <= 0) return 'unknown-policy';
-    const cost = [...work.values()].reduce((sum, row) => sum + Math.min(horizon, row.remaining) * row.rate / 3600, window.used_percent);
-    if (cost > Math.min(100, pace.baseline + band[1] * pace.quota)) return 'pacing';
-    underuse ||= cost < pace.baseline + band[0] * pace.quota;
+    const cost = window.used_percent + pace.gross + Math.min(horizon, remaining) * rate / 3600;
+    if (cost > pace.edges[1]) return 'pacing';
+    underuse ||= cost < pace.edges[0];
   }
   return underuse ? 'underuse' : 'admit';
 }
@@ -196,7 +188,6 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
   const { grants, runs, latest } = model, { sessions } = input.state.result, history = input.events.result.events;
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
   const spent = model.spent.get(task) ?? 0, remaining = Math.max(0, size - spent);
-  const left = row => Math.max(0, row.declaration?.size - (model.spent.get(row) ?? 0));
   const claims = new Map([...latest].filter(([sid, { cut, row }]) =>
     openRun(runs.get(sid)) || !terminal(row) && !runs.get(sid).some(run => run.seq > cut.cursor)));
   const own = [...claims.values()].filter(grant => grant.row === task);
@@ -210,14 +201,11 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
         [...windows(account).values()].some(window => !window || exhausted(window))) continue;
     stageOnce(entries, incident(task, ['stall', id, at], { reason: 'stall', session: id, at }));
   }
-  const resets = structuredClone(previous.resets ?? {});
-  const measured = windows(request?.account);
-  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, latest, left, remaining, measured, resets, records) : 'observed';
+  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, latest, remaining, windows(request?.account)) : 'observed';
   const admitted = verdict === 'admit' || verdict === 'underuse';
-  if (verdict === 'reset-due') resets[request.account] = { at: now, cycle: measured.get('seven_day').cycle };
   const kept = grants.filter(grant => grant.row === task).map(({ row, ...grant }) => grant);
-  if (admitted) kept.push({ id: request.id, account: request.account, at: now, cut: { cursor: history.length, event: mark(history, history.length) } });
-  const shadow = { at: now, grants: kept, resets, stop };
+  if (admitted) kept.push({ id: request.id, account: request.account, at: now, cut: { cursor: input.events.result.cursor, event: mark(history, input.events.result.cursor) } });
+  const shadow = { at: now, grants: kept, stop };
   if (entries.length || !same(previous, shadow)) await save([...entries, { ...task, shadow }]);
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, grants: kept };
 }
@@ -344,11 +332,8 @@ function replace(path, value, cut) {
 }
 const fields = (value, schema) => plain(value) && Object.keys(value).every(key => Object.hasOwn(schema, key)) && valid(schema, value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const optional = rule => value => value === undefined || rule(value);
-const pace = { baseline: value => ordered(0, value, 100), quota: value => positive(value) && value <= 100, until: integer, cycle: text };
-const accountPolicy = { band: value => Array.isArray(value) && value.length === 2 && ordered(0, ...value),
-  internal_reset_epoch: optional(integer), resets_left: optional(value => fields(value, { seven_day: integer })),
-  windows: value => plain(value) && Object.entries(value).every(([name, row]) => ['five_hour', 'seven_day'].includes(name) && fields(row, pace)) };
+const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite), until: integer, cycle: text };
+const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => ['five_hour', 'seven_day'].includes(name) && fields(row, pace)) };
 const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
   accounts: value => plain(value) && Object.entries(value).every(([id, row]) => /^[\w-]+:[\w-]+$/.test(id) && fields(row, accountPolicy)) };
 function bootstrap(root, cut, roster) {
