@@ -124,7 +124,7 @@ function clock(books, task, previous, { state, events, now }) {
       ![...runs].every(([id, list]) => {
         const open = openRun(list), session = sessions.find(row => row.id === id);
         return open ? session?.availability === 'running' && session.account_id === latest.get(id).account &&
-          (session.active_since === open.hook || ordered(open.window?.[0], session.active_since, open.window?.[1])) :
+          (Number.isFinite(open.hook) && session.active_since === open.hook || ordered(open.window?.[0], session.active_since, open.window?.[1])) :
           !session || session.availability === 'stopped';
       })) return;
   const legacy = previous.owned && Object.values(previous.owned);
