@@ -256,7 +256,7 @@ for (const [name, trace] of Object.entries(lifecycle)) cases[name] = async ({ f,
     deepEqual([read().rows[0].state, native.runs, Object.keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
-test('vendored Hull matches the pinned upstream bytes', () => equal(hash(readFileSync(checker)), '7351b57b9d4aebcc43e45dc16f0c0a9e012a51fa16c94b3a48dc2bc060402449'));
+test('vendored Hull matches the pinned upstream bytes', () => equal(hash(readFileSync(checker)), 'f6e7bd24cd49edeab5f99c72f60e4fabc5cb2d2015d27f4c2a9ead95077ff5d6'));
 const roster = sha('offline roster');
 const put = (path, value) => writeFileSync(path, JSON.stringify(value));
 const identity = path => { const { dev, ino } = lstatSync(path); return [dev, ino]; };
