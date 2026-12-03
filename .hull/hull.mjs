@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID, verify } from 'node:crypto';
 import { createRequire } from 'node:module';
-
 const { Marked } = createRequire(import.meta.url)('marked');
 const markdown = new Marked({ gfm: true, extensions: [{
   name: 'displayMath', level: 'block', start: source => source.indexOf('$$'),
@@ -13,38 +12,28 @@ const markdown = new Marked({ gfm: true, extensions: [{
     if (match) return { type: 'displayMath', raw: match[0], text: match[1] };
   },
 }] });
-
 const slug = text => text.toLowerCase().replace(/<[^>]*>/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
   .replace(/[^\p{L}\p{N}_\-\s]/gu, '').replace(/ /g, '-');
-function localTarget(file, href) {
-  const [location, hash] = href.split('#'), decoded = decodeURIComponent(location.split('?')[0]);
-  if (/[\\\0]/.test(decoded)) throw new Error('invalid local path');
-  const target = !decoded ? file : decoded.startsWith('/') ? path.posix.normalize(decoded).slice(1) || '.'
-    : path.posix.join(path.posix.dirname(file), decoded);
-  return { target, hash: hash ? decodeURIComponent(hash) : '' };
-}
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }), forbidden = /[\p{Cc}\\]/u;
 const markdownPage = file => /\.(md|markdown|mdown|mkd|mkdn|mkdown)$/i.test(file);
-const scoreFile = '.hull/score.json', mapFile = '.hull/map.toml';
+const scoreFile = '.hull/score.json', mapFile = '.hull/map.toml', noMap = { components: Object.create(null), declaredProduction: [] };
 const boundaryFields = ['commands', 'config', 'deps', 'public', 'uses'];
 const quoted = /"(?:[^"\\\n]|\\(?:["\\bfnrt]|u[0-9a-fA-F]{4}))*"/.source;
-const section = '\\[components\\.([a-z][a-z0-9_-]*)\\]';
-const assignment = '([a-z]+)[ \\t]*=[ \\t]*(' + quoted + '|\\[(?:' + quoted + '|[\\s,])*\\]|\\d+)';
+const section = '\\[components\\.([a-z][a-z0-9_-]*)\\]', assignment = '([a-z]+)[ \\t]*=[ \\t]*(' + quoted + '|\\[(?:' + quoted + '|[\\s,])*\\]|\\d+)';
 const mapRow = new RegExp('^(?:' + section + '|' + assignment + ')[ \\t]*(?:\\n|$)');
 const textList = (value, accepts = Boolean) => Array.isArray(value) && value.every(item =>
   typeof item === 'string' && item.trim() === item && item.length > 0 && !/[\x00-\x1f]/.test(item) && accepts(item));
 const count = value => Number.isSafeInteger(value) && value >= 0;
-const relative = file => typeof file === 'string' && !/[\x00-\x1f\\]/.test(file) &&
-  file.split('/').every(piece => piece && piece !== '.' && piece !== '..');
+const relative = file => typeof file === 'string' && !/[\x00-\x1f\\]/.test(file) && file.split('/').every(piece => piece && piece !== '.' && piece !== '..');
 const pattern = value => relative(value) && value.split('/').every((piece, index, pieces) =>
   !piece.includes('*') || piece === '*' || (piece === '**' && index === pieces.length - 1));
 function parseMap(source, files, migration) {
-  const uncomment = token => token.startsWith('#') ? '' : token;
-  let input = source.replace(/\r\n/g, '\n').replace(/"(?:[^"\\\n]|\\.)*"|#[^\n]*/g, uncomment).trim();
+  let input = source.replace(/\r\n/g, '\n').replace(/"(?:[^"\\\n]|\\.)*"|#[^\n]*/g, token => token.startsWith('#') ? '' : token).trim();
   const components = Object.create(null), top = Object.create(null);
   let table = top;
   while (input) {
     const [match, name, key, value] = mapRow.exec(input) ?? [];
-    if (!match) throw new Error('unsupported map syntax near ' + JSON.stringify(input.split('\n')[0]));
+    assert(match, 'unsupported map syntax near ' + JSON.stringify(input.split('\n')[0]));
     if (name && Object.hasOwn(components, name)) throw new Error('duplicate component ' + name);
     if (key && Object.hasOwn(table, key)) throw new Error('duplicate map key ' + key);
     if (name) table = components[name] = Object.create(null);
@@ -54,14 +43,12 @@ function parseMap(source, files, migration) {
   assert(Object.keys(top).every(key => key === 'docs' && textList(top.docs, pattern)), 'invalid legacy docs declaration');
   assert(Object.keys(components).length, 'map needs at least one component');
   const lists = ['names', ...boundaryFields], lineTypes = ['production', 'tests'];
-  const fields = ['role', 'paths', 'budget', 'productionbudget', 'page', 'nonhandwritten', ...lineTypes, ...lists];
+  const fields = ['role', 'paths', 'budget', 'productionbudget', 'testexcess', 'page', 'nonhandwritten', ...lineTypes, ...lists];
   const declaredProduction = Object.values(components).flatMap(component => component.production ?? []);
   for (const [name, component] of Object.entries(components)) {
     const { role, paths, budget, productionbudget, page } = component;
-    assert(Object.keys(component).every(key => fields.includes(key)) &&
-      textList([role]) && (migration || /^[a-z][a-z0-9-]*$/.test(role)) &&
-      textList(paths, pattern) && paths.length && count(budget ?? productionbudget) &&
-      (budget === undefined || productionbudget === undefined) &&
+    assert(Object.keys(component).every(key => fields.includes(key)) && textList([role]) && (migration || /^[a-z][a-z0-9-]*$/.test(role)) &&
+      textList(paths, pattern) && paths.length && count(budget ?? productionbudget) && (budget === undefined || productionbudget === undefined) && (component.testexcess === undefined || count(component.testexcess)) &&
       lists.every(key => !Object.hasOwn(component, key) || textList(component[key])) &&
       (page === undefined || (relative(page) && markdownPage(page))), 'invalid map fields for component ' + name);
     for (const field of lineTypes) {
@@ -71,7 +58,8 @@ function parseMap(source, files, migration) {
     }
     if (component.nonhandwritten !== undefined) assert(textList(component.nonhandwritten, file =>
       relative(file) && matches(paths, file) && files.get(file)?.bytes), 'invalid nonhandwritten paths for component ' + name);
-    for (const key of ['deps', 'public', 'uses', 'nonhandwritten']) if (component[key]) component[key] = new Set(component[key]);
+    for (const key of ['deps', 'public', 'nonhandwritten']) if (component[key]) component[key] = new Set(component[key]);
+    if (component.uses) component.uses = new Map(component.uses.map(token => [token, null]));
   }
   return { components, declaredProduction };
 }
@@ -95,24 +83,21 @@ function addsCoverage(previous, glob) {
   }
   return false;
 }
-
-const git = (root, args, encoding = 'utf8', input) => execFileSync('git', args, {
-  cwd: root, encoding, input, maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'],
+const git = (root, args, encoding = 'utf8', input) => execFileSync('git', ['--no-replace-objects', ...args], {
+  cwd: root, encoding, input, maxBuffer: 64 * 1024 * 1024, stdio: 'pipe', env: { ...process.env, GIT_GRAFT_FILE: '/dev/null' },
 });
 const digestOf = file => file.digest ??= createHash('sha256').update(file.bytes).digest('hex');
-const blob = (mode, bytes) => mode === '120000'
-  ? { mode, link: bytes.toString('utf8'), linkHash: 'link:' + digestOf({ bytes }) }
-  : { mode, bytes };
-function inventory(root, tree, strictPaths = false) {
-  const decoder = strictPaths && new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-  const list = (...args) => (decoder ? decoder.decode(git(root, args, null)) : git(root, args)).split('\0').filter(Boolean);
+const blob = (mode, bytes) => mode === '120000' ? { mode, link: bytes, linkHash: 'link:' + digestOf({ bytes }) } : { mode, bytes };
+function inventory(root, tree, lost) {
+  const list = (...args) => git(root, args, 'latin1').split('\0').filter(Boolean).flatMap(row => {
+    try { return utf8.decode(Buffer.from(row, 'latin1')); } catch (error) { lost(error); return []; }
+  });
   const files = new Map(), blobs = [], names = new Set();
   for (const row of tree ? list('ls-tree', '-rz', tree) : list('ls-files', '-z', '--stage')) {
     const tab = row.indexOf('\t'), file = row.slice(tab + 1);
     const [mode, second, third] = row.slice(0, tab).split(' ');
-    const oid = tree ? third : second;
-    if (mode === '160000') files.set(file, { mode, gitlink: oid });
-    else if (tree) blobs.push([mode, oid, file]);
+    if (mode === '160000') files.set(file, { mode, gitlink: tree ? third : second });
+    else if (tree) blobs.push([mode, third, file]);
     else names.add(file);
   }
   if (tree && blobs.length) {
@@ -120,21 +105,25 @@ function inventory(root, tree, strictPaths = false) {
     const body = git(root, ['cat-file', '--batch'], null, blobs.map(([, oid]) => oid).join('\n') + '\n');
     let start = 0;
     for (const [mode, oid, file] of blobs) {
-      const end = body.indexOf(10, start);
-      const size = Number(body.toString('ascii', start, end).split(' ')[2]);
-      if (!count(size) || size >= body.length - end) throw new Error('unreadable Git blob ' + oid);
-      files.set(file, blob(mode, body.subarray(end + 1, end + 1 + size)));
-      start = end + size + 2;
+      const end = body.indexOf(10, start), size = Number(body.toString('ascii', start, end).split(' ')[2]);
+      if (end >= 0 && count(size) && size < body.length - end) {
+        files.set(file, blob(mode, body.subarray(end + 1, end + 1 + size)));
+        start = end + size + 2;
+        continue;
+      }
+      lost(new Error('unreadable Git blob ' + oid));
+      if (end < 0 || Number.isFinite(size)) break;
+      start = end + 1;
     }
   } else if (!tree) {
     for (const file of list('ls-files', '-z', '--others', '--exclude-standard')) names.add(file);
-    for (const file of [...names.difference(files)].sort()) {
-      const absolute = path.join(root, file);
-      const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
-      if (stat?.isSymbolicLink()) files.set(file, blob('120000', fs.readlinkSync(absolute, { encoding: 'buffer' })));
+    for (const file of [...names.difference(files)].sort()) try {
+      const absolute = path.join(root, file), stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink() && fs.realpathSync.native(path.dirname(absolute)) === path.dirname(absolute))
+        files.set(file, blob('120000', fs.readlinkSync(absolute, { encoding: 'buffer' })));
       else if (stat?.isFile() && fs.realpathSync(absolute) === absolute)
         files.set(file, blob(stat.mode & 0o100 ? '100755' : '100644', fs.readFileSync(absolute)));
-    }
+    } catch (error) { lost(error); }
   }
   return files;
 }
@@ -143,16 +132,262 @@ const text = (files, file) => regularFile(file, files.get(file)?.bytes).toString
 const contentId = file => file?.bytes ? digestOf(file) : file?.gitlink ?? file?.linkHash;
 const fileId = file => file && file.mode + ':' + contentId(file);
 const union = (before, after) => new Set([...(before?.keys() ?? []), ...after.keys()]);
-const lines = bytes => bytes.includes(0) ? 0 : bytes.reduce(
-  (total, byte) => total + Number(byte === 10), Number(bytes.length > 0 && bytes.at(-1) !== 10));
+// Token measure. Each charged text costs max(lexical words, ceil(code points / 16)); a file with a pinned grammar charges its named leaves.
+const need = createRequire(import.meta.url), memo = new Map(), once = (key, make) => memo.get(key) ?? memo.set(key, make()).get(key);
+const pins = Object.fromEntries(`web-tree-sitter 63dfddbe48b8063e660fd9448c21f1604a021de7e8cb610ca357ecad7e3fc248
+yaml 2d58984e0ae80de4acbd8f009fab332f5ce77d9e1a5f138a3058a0ada6567fb9
+prettier/plugins/babel.js 78ec0c9b08128b8d01e79a1b1f67dda19ac099cf5fd82b7d601308b4047e8de3
+@lumis-sh/wasm-javascript/tree-sitter-javascript.wasm 78869fe841c92a0adaed35a081f662771011101f23b127c9d8741abdf37103d1
+@lumis-sh/wasm-bash/tree-sitter-bash.wasm 9440d159d2afba2f1dd2de21e03b02f0b11e612ab2cb0ec1872ddc65ef5cbc0d
+@lumis-sh/wasm-kotlin/tree-sitter-kotlin.wasm fb12daaa0cc7ee3eaa85950e213bf102beb881d29c78208ef89bb4fd3052b68a
+@lumis-sh/wasm-python/tree-sitter-python.wasm 7d8934e5bd5f808e44a8352722c06b1c11d30ea0f4a5bc0e4ace614a6e24cb0f
+@lumis-sh/wasm-toml/tree-sitter-toml.wasm 6be619e4a01e3017b7847f44cbec4717de45274ffddf224716ffe90e9a12e4c5
+@lumis-sh/wasm-gitignore/tree-sitter-gitignore.wasm 9ba1940efdaa40c92d2fd1f984223bc780688c8bf39f26321936e4a83576754e
+tree-sitter-jq/tree-sitter-jq.wasm dac21264346d5bf02b61b869ae898099bcda45b8789414aa72ab4b8fbf1a46b8`.split('\n').map(row => row.split(' ')));
+const pinned = spec => {
+  const file = need.resolve(spec);
+  assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'), pins[spec], 'unpinned dependency ' + spec);
+  return file;
+};
+const parserOf = lang => once(lang, async () => {
+  const { Parser, Language } = need(pinned('web-tree-sitter')), parser = (await once('init', () => Parser.init()), new Parser());
+  parser.setLanguage(await Language.load(pinned(Object.keys(pins).find(spec => spec.endsWith('/tree-sitter-' + lang + '.wasm')))));
+  return parser;
+});
+const babel = () => need(pinned('prettier/plugins/babel.js')).parsers, yaml = () => need(pinned('yaml'));
+const lexeme = /[\p{L}_][\p{L}\p{N}_]*|0[xX][\da-fA-F_]+|0[bBoO][\d_]+|(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?|\p{N}+/gu;
+const escape = /\\(?:x([\da-fA-F]{2})|u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|U([\da-fA-F]{8}))|\\\r?\n/g;
+const named = (_, ...hex) => {
+  const digits = hex.slice(0, 4).find(Boolean), code = parseInt(digits ?? '', 16);
+  return !digits ? '' : code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : ' ';
+};
+// NUL marks a hole and is not counted.
+const cost = text => {
+  const read = String(text).replace(escape, named);
+  return Math.max((read.match(lexeme) ?? []).length, Math.ceil([...read.replaceAll('\0', '')].length / 16));
+};
+const lit = text => Math.max(1, cost(text));
+const comment = node => node.type === 'comment' || node.type.endsWith('_comment');
+const textAtoms = new Set('string template_string string_literal concatenated_string quoted_key'.split(' '));
+const scalars = Object.fromEntries(Object.entries({ javascript: 'number true false null', jq: 'number true false null', python: 'integer float true false none',
+  kotlin: 'character_literal integer_literal real_literal hex_literal bin_literal long_literal unsigned_literal boolean_literal null',
+  toml: 'integer float boolean offset_date_time local_date_time local_date local_time' }).map(([lang, types]) => [lang, new Set(types.split(' '))]));
+const holeTypes = new Set('template_substitution interpolated_expression interpolated_identifier interpolation format_expression'.split(' '));
+const addition = new Set(['binary_operator', 'binary_expression', 'additive_expression', 'string_concat']);
+const cdecode = text => text.replace(/\\(?:x([\da-fA-F]{1,2})|u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|U([\da-fA-F]{8})|([0-7]{1,3})|(\r?\n)|([\s\S]))/g, (_, x, braced, u, long, octal, newline, other) => {
+  const code = x ?? braced ?? u ?? long;
+  if (code) return String.fromCodePoint(parseInt(code, 16));
+  return octal ? String.fromCharCode(parseInt(octal, 8)) : newline ? '' : { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v', a: '\x07', e: '\x1b' }[other] ?? other;
+});
+// Only same-type literal joins fold into one literal.
+function stringKind(node, lang) {
+  if (textAtoms.has(node.type) && node.type !== 'quoted_key') {
+    if (lang === 'python' && node.type === 'concatenated_string') {
+      const kinds = node.namedChildren.filter(child => !comment(child)).map(child => stringKind(child, lang));
+      return kinds.length && kinds.every(kind => kind === kinds[0]) ? kinds[0] : undefined;
+    }
+    return lang === 'python' && /^[rbf]*b[rbf]*["']/i.test(node.text) ? 'bytes' : 'text';
+  }
+  const kids = node.namedChildren.filter(child => !comment(child) && child.type !== 'concatenating_space');
+  if (node.type === 'parenthesized_expression' || node.type === 'grouping') return kids.length === 1 ? stringKind(kids[0], lang) : undefined;
+  if (!addition.has(node.type) || kids.length !== 2 || (node.type !== 'string_concat' && !node.children.some(child => !child.isNamed && child.type === '+'))) return;
+  const [left, right] = kids.map(child => stringKind(child, lang));
+  if (left === right) return left;
+}
+// Static text of one literal with holes replaced by NUL, and its hole nodes.
+async function literal(node, lang, holes) {
+  if (node.type === 'concatenated_string' || node.type === 'parenthesized_expression' || node.type === 'grouping' || addition.has(node.type)) {
+    let text = '';
+    for (const child of node.namedChildren) if (comment(child)) holes.push(child); else if (child.type !== 'concatenating_space') text += await literal(child, lang, holes);
+    return text;
+  }
+  const inner = node.namedChildren.filter(child => holeTypes.has(child.type));
+  holes.push(...inner);
+  if (lang === 'javascript') {
+    const { type, value, quasis } = (await babel().babel.parse('(' + node.text + ')', {})).program.body[0].expression;
+    return type === 'StringLiteral' ? value : quasis.map(quasi => quasi.value.cooked ?? quasi.value.raw).join('\0');
+  }
+  let text = node.text;
+  for (const hole of [...inner].reverse()) text = text.slice(0, hole.startIndex - node.startIndex) + '\0' + text.slice(hole.endIndex - node.startIndex);
+  if (lang === 'python') {
+    const [, prefix, , body] = /^([A-Za-z]*)("""|'''|"|')([\s\S]*)\2$/.exec(text) ?? assert.fail(text);
+    return /r/i.test(prefix) ? body : cdecode(body);
+  }
+  if (lang === 'kotlin') return text.startsWith('"""') ? text.slice(3, -3) : cdecode(text.slice(1, -1));
+  if (lang === 'toml') return text.startsWith("'") ? text.replace(/^'''\n?|'''$|^'|'$/g, '') : cdecode(text.replace(/^"""\n?|"""$|^"|"$/g, '').replace(/\\\s*\n\s*/g, ''));
+  return cdecode(text.slice(1, -1));
+}
+async function walk(node, lang) {
+  if (comment(node)) return lit(node.text);
+  if (textAtoms.has(node.type) || (addition.has(node.type) && stringKind(node, lang))) {
+    const holes = [];
+    let total = lit(await literal(node, lang, holes));
+    for (const hole of holes) total += comment(hole) ? lit(hole.text) : Math.max(1, await leaves(hole, lang));
+    return total;
+  }
+  if (scalars[lang]?.has(node.type) || node.type === 'regex' || node.type === 'bare_key') return lit(node.text);
+  if (lang === 'gitignore' && node.type === 'pattern') return lit(node.text.replace(/\\(.)/g, '$1'));
+  // A named node without named children is a leaf, so `[]` and `()` cost like `""`.
+  if (!node.namedChildCount) return node.isNamed && node.endIndex > node.startIndex ? lit(node.text) : 0;
+  return leaves(node, lang);
+}
+const leaves = async (node, lang) => { let total = 0; for (const child of node.children) total += await walk(child, lang); return total; };
+const spans = pairs => {
+  const merged = [];
+  for (const [start, end] of pairs.sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+    if (end <= start) continue;
+    if (merged.length && start <= merged.at(-1)[1]) merged.at(-1)[1] = Math.max(merged.at(-1)[1], end); else merged.push([start, end]);
+  }
+  return merged;
+};
+const after = (sorted, at) => {
+  let low = 0, high = sorted.length;
+  while (low < high) { const mid = (low + high) >> 1; if (sorted[mid][0] <= at) low = mid + 1; else high = mid; }
+  return low;
+};
+const covers = (merged, start, end) => { const found = after(merged, start); return found > 0 && start < merged[found - 1][1] && end <= merged[found - 1][1]; };
+// Bash: shfmt's tree names the words, so quoting and escaping cannot move a word boundary. Tree-sitter's named leaves cover the rest.
+function bashCharge(source, root) {
+  const shfmt = process.env.HULL_SHFMT ?? 'shfmt', run = args => execFileSync(shfmt, args, { input: Buffer.from(source), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  assert.equal(execFileSync(shfmt, ['--version'], { encoding: 'utf8' }).trim(), 'v3.12.0', 'unpinned dependency shfmt');
+  const offsets = new Map([[0, 0]]);
+  let utf16 = 0, bytes = 0;
+  for (const character of source) { utf16 += character.length; bytes += Buffer.byteLength(character); offsets.set(bytes, utf16); }
+  const words = [], masks = [], empty = [], holes = [], span = node => [offsets.get(node.Pos.Offset), offsets.get(node.End.Offset)];
+  function word(node) {
+    const [from, to] = span(node), live = [], texts = [];
+    let current = '';
+    const part = (piece, quoted) => {
+      if (piece.Type === 'Lit') {
+        const value = piece.Value ?? '';
+        current += quoted ? value.replace(/\\(["\\$\x60\n])/g, (_, c) => c === '\n' ? '' : c) : value.replace(/\\([\s\S])/g, (_, c) => c === '\n' ? '' : c);
+      } else if (piece.Type === 'SglQuoted') current += piece.Dollar ? ansi(piece.Value ?? '') ?? '' : piece.Value ?? '';
+      else if (piece.Type === 'DblQuoted') for (const child of piece.Parts ?? []) part(child, true);
+      else {
+        texts.push(current); current = '';
+        live.push(span(piece)); holes.push(span(piece)); collect(piece);
+      }
+    };
+    for (const piece of node.Parts ?? []) part(piece, false);
+    texts.push(current);
+    let cursor = from;
+    for (const [start, end] of live) { masks.push([cursor, start]); cursor = end; }
+    masks.push([cursor, to]);
+    words.push([from, to, lit(texts.join('\0'))]);
+  }
+  function collect(node, role) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) return node.forEach(value => collect(value, role));
+    if (!node.Pos || !node.End) return Object.values(node).forEach(value => collect(value, role));
+    if (role === 'Hdoc') return;
+    if (node.Parts || node.Type === 'Word') return word(node);
+    if ((role === 'Assigns' || role === 'Args') && node.Name && !node.Naked && !node.Value && !node.Array) empty.push(span(node));
+    for (const [key, value] of Object.entries(node)) collect(value, node.Hdoc && key === 'Word' ? 'Delimiter' : key);
+  }
+  collect(JSON.parse(run(['-ln=bash', '--to-json'])));
+  const hide = spans(masks), units = [];
+  function visit(node) {
+    if (node.type === 'heredoc_body') {
+      const quoted = /['"\\]/.test(node.parent.children.find(child => child.type === 'heredoc_start')?.text ?? '');
+      let text = node.text;
+      for (const child of [...node.namedChildren].reverse()) if (child.type !== 'heredoc_content') text = text.slice(0, child.startIndex - node.startIndex) + '\0' + text.slice(child.endIndex - node.startIndex);
+      units.push([node.startIndex, node.endIndex, lit(quoted ? text : text.replace(/\\\n/g, '').replace(/\\([$\x60\\])/g, '$1'))]);
+      for (const child of node.namedChildren) if (child.type !== 'heredoc_content') visit(child);
+    } else if (comment(node)) units.push([node.startIndex, node.endIndex, lit(node.text)]);
+    else if (node.childCount) node.children.forEach(visit);
+    else if (node.isNamed && node.endIndex > node.startIndex && !covers(hide, node.startIndex, node.endIndex)) units.push([node.startIndex, node.endIndex, lit(node.text)]);
+  }
+  visit(root);
+  const all = [...units, ...words, ...empty.map(([from, to]) => [from, to, 1])];
+  // An anonymous-only expansion, such as an empty substitution, counts one token. The word itself may coincide with its hole.
+  const starts = all.map(([from, to]) => [from, to]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const inside = (from, to) => {
+    for (let at = after(starts, from - 1); at < starts.length && starts[at][0] < to; at++) if (starts[at][1] <= to && (starts[at][0] > from || starts[at][1] < to)) return true;
+    return false;
+  };
+  return all.reduce((total, unit) => total + unit[2], 0) + holes.filter(([from, to]) => !inside(from, to)).length;
+}
+// Conservative UTF-8 decoder for Bash ANSI-C words: an ambiguous or non-UTF-8 escape yields nothing.
+function ansi(source) {
+  const specials = { a: 7, b: 8, e: 27, E: 27, f: 12, n: 10, r: 13, t: 9, v: 11, "'": 39, '"': 34, '\\': 92, '?': 63 }, chunks = [];
+  for (const token of source.match(/\\(?:x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,8}|[0-7]{1,3}|[\s\S])|[^\\]+/g) ?? []) {
+    const kind = token[1];
+    if (token[0] !== '\\') chunks.push(Buffer.from(token));
+    else if (kind in specials) chunks.push(Buffer.from([specials[kind]]));
+    else if (/[0-7]/.test(kind)) chunks.push(Buffer.from([parseInt(token.slice(1), 8) & 255]));
+    else if (kind === 'x' && token.length > 2) chunks.push(Buffer.from([parseInt(token.slice(2), 16)]));
+    else if ((kind === 'u' || kind === 'U') && token.length > 2) {
+      const code = parseInt(token.slice(2), 16);
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return;
+      chunks.push(Buffer.from(String.fromCodePoint(code)));
+    } else return;
+  }
+  const bytes = Buffer.concat(chunks);
+  try { return bytes.includes(0) ? undefined : utf8.decode(bytes); } catch { return undefined; }
+}
+function yamlCharge(source) {
+  const { parseDocument, isAlias, isScalar, isMap, Lexer } = yaml(), document = parseDocument(source, { version: '1.2', schema: 'core', intAsBigInt: true, uniqueKeys: true });
+  assert.equal(document.errors.length + document.warnings.length, 0, 'refuse: yaml parse recovery');
+  const value = node => {
+    if (node === null) return 1;
+    const anchor = node.anchor ? lit(node.anchor) : 0;
+    if (isAlias(node)) return lit(node.source);
+    if (isScalar(node)) return anchor + lit(String(node.value));
+    return anchor + (isMap(node) ? node.items.reduce((sum, pair) => sum + value(pair.key) + value(pair.value), 0) : node.items.reduce((sum, item) => sum + value(item), 0));
+  };
+  let total = 0;
+  for (const token of new Lexer().lex(source)) if (token[0] === '#') total += lit(token);
+  return total + (document.contents === null && !/^---/m.test(source) ? 0 : value(document.contents));
+}
+const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
+export async function charge(lang, source) {
+  if (lang === 'text') return cost(source);
+  if (lang === 'markdown') return cost(source.replace(/\\([!-\/:-@\[-`{-~])/g, '$1').replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (match, entity) =>
+    entity[0] === '#' ? String.fromCodePoint(entity[1] === 'x' || entity[1] === 'X' ? parseInt(entity.slice(2), 16) : +entity.slice(1)) : entities[entity] ?? match));
+  if (lang === 'yaml') return yamlCharge(source);
+  if (lang === 'json') {
+    JSON.parse(source);
+    const total = node => node.type === 'ObjectExpression' ? node.properties.reduce((sum, pair) => sum + total(pair.key) + total(pair.value), 0)
+      : node.type === 'ArrayExpression' ? node.elements.reduce((sum, item) => sum + total(item), 0) : lit(node.type === 'StringLiteral' ? node.value : node.extra?.raw ?? String(node.value));
+    return total((await babel().json.parse(source, {})).node);
+  }
+  const tree = (await parserOf(lang)).parse(source);
+  try {
+    assert(!tree.rootNode.hasError, 'refuse: ' + lang + ' parse recovery');
+    return lang === 'bash' ? bashCharge(source, tree.rootNode) : await walk(tree.rootNode, lang);
+  } finally { tree.delete(); }
+}
+const grammarOf = new Map(Object.entries({ sh: 'bash', js: 'javascript', mjs: 'javascript', cjs: 'javascript', jq: 'jq', py: 'python', yaml: 'yaml', yml: 'yaml',
+  md: 'markdown', toml: 'toml', json: 'json', kt: 'kotlin', kts: 'kotlin' })), interpreterOf = new Map(Object.entries({ bash: 'bash', sh: 'bash', node: 'javascript', python3: 'python', jq: 'jq' }));
+// Grammar by extension, else by shebang, else text; a disagreement is refused.
+function language(file, source) {
+  const byName = grammarOf.get(/\.([^.\/]+)$/.exec(file)?.[1]) ?? (file.endsWith('.gitignore') ? 'gitignore' : undefined);
+  const byShebang = interpreterOf.get(/^#![ \t]*(?:\/(?:usr\/)?bin\/env[ \t]+|\/(?:usr\/(?:local\/)?)?bin\/)([a-z0-9]+)[ \t]*\r?$/.exec(source.split('\n', 1)[0])?.[1]);
+  assert(!(byName && byShebang && byName !== byShebang), 'refuse: extension and shebang disagree: ' + file);
+  return byName ?? byShebang ?? 'text';
+}
+const textOf = bytes => { try { const text = utf8.decode(bytes); return text.includes('\0') ? null : text; } catch { return null; } };
+// Charge every owned blob once. A link is its target text and may not leave the tree.
+async function price(files, components) {
+  const owners = Object.values(components);
+  for (const [file, entry] of files) {
+    if (entry.gitlink) continue;
+    if (entry.link) {
+      const target = textOf(entry.link);
+      assert(target !== null && !target.startsWith('/') && !/^\.\.(?:\/|$)/.test(path.posix.normalize(path.posix.join(path.posix.dirname(file), target))), 'refuse: link leaves the tree: ' + file);
+    }
+    if (file === scoreFile || !owners.some(component => matches(component.paths, file))) continue;
+    const source = textOf(entry.bytes ?? entry.link);
+    if (source === null) assert(owners.some(component => component.nonhandwritten?.has(file)), 'refuse: non-text blob needs a nonhandwritten binding: ' + file);
+    entry.tokens = source === null ? 0 : await once(JSON.stringify([file, contentId(entry)]), () => charge(entry.link ? 'text' : language(file, source), source));
+  }
+}
 function boundaries(entries, components, report) {
-  const claims = new Map(), paths = [];
-  const duplicate = report('duplicateOwners'), issue = report('structure'), reach = report('reachIns');
+  const claims = new Map(), paths = [], duplicate = report('duplicateOwners'), issue = report('structure'), reach = report('reachIns');
   for (const [owner, component] of entries) {
     for (const [kind, values] of [['role', [component.role]], ['command', component.commands],
       ['config', component.config], ['name', component.names]]) for (const value of values ?? []) {
-      const key = kind + ':' + value;
-      const owners = claims.get(key) ?? new Set();
+      const key = kind + ':' + value, owners = claims.get(key) ?? new Set();
       if (owners.has(owner)) issue('duplicate_' + kind, value, 'repeated claim', [owner]);
       owners.add(owner);
       claims.set(key, owners);
@@ -174,6 +409,7 @@ function boundaries(entries, components, report) {
       const owner = owners?.size === 1 && !name.startsWith('role:') && owners.values().next().value;
       if (component.public?.has(name) && owner !== caller) unverified(caller, 'unowned public name ' + name);
       if (!component.uses?.has(name)) continue;
+      component.uses.set(name, owner);
       if (!owner) unverified(caller, 'unresolved use ' + name);
       else if (caller !== owner && ((component.deps && !component.deps.has(owner)) ||
         components[owner].public?.has(name) === false))
@@ -183,29 +419,26 @@ function boundaries(entries, components, report) {
 }
 function structure(files, components, entries, ownersOf, add) {
   const totals = new Map(entries.map(([name]) => [name, { total: 0, production: 0, tests: 0 }]));
-  for (const [file, { bytes }] of files) {
+  for (const [file, { tokens }] of files) {
     const owners = ownersOf(file);
     if (!owners.length) add('unmapped_file', file);
     if (owners.length > 1) add('duplicate_path', file, owners.join(', '));
-    if (!owners.length || !bytes || file === scoreFile) continue;
-    const length = lines(bytes);
+    if (!owners.length || tokens === undefined) continue;
     for (const name of owners) {
       const { production, tests } = components[name], counts = totals.get(name);
       const isProduction = matches(production, file), isTest = matches(tests, file);
       if (isProduction && isTest) throw new Error('overlapping production and test paths for ' + name + ': ' + file);
-      if (!components[name].nonhandwritten?.has(file)) counts.total += length;
-      if (isProduction || isTest) counts[isProduction ? 'production' : 'tests'] += length;
+      if (!components[name].nonhandwritten?.has(file)) counts.total += tokens;
+      if (isProduction || isTest) counts[isProduction ? 'production' : 'tests'] += tokens;
     }
   }
   for (const [name, { budget, productionbudget }] of entries) {
-    const { total, production, tests } = totals.get(name);
+    const charge = totals.get(name), { total, production } = charge;
     const used = budget === undefined ? production : total, limit = budget ?? productionbudget;
-    if (used > limit) add('budget_overrun', name, used + ' lines > ' + limit, [name]);
-    if (tests > production) add('test_proportion', name, tests + ' test lines > ' + production + ' production lines', [name]);
+    if ((charge.spare = limit - used) < 0) add('budget_overrun', name, used + ' tokens > ' + limit, [name]);
   }
   return totals;
 }
-
 const words = text => text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/<[^>]*>/g, '').match(/\S+/g)?.length ?? 0;
 function prose(content, tokens, report) {
   function limit(text, size, label) {
@@ -218,74 +451,63 @@ function prose(content, tokens, report) {
     if (type === 'list') for (const item of token.items) limit(item.text, 30, 'bullet');
     if (type === 'table') for (const cell of token.rows.flat()) limit(cell.text, 60, 'table cell');
     if (type === 'blockquote') token.tokens.forEach(visit);
-    if (type === 'code' && /[=∇∈]/.test(text) && (!token.lang || token.lang === 'text'))
-      report('mathematical code block needs display LaTeX');
+    if (type === 'code' && /[=∇∈]/.test(text) && (!token.lang || token.lang === 'text')) report('mathematical code block needs display LaTeX');
   }
   (tokens ?? markdown.lexer(content)).forEach(visit);
   if (/\x60[^\x60\n]*(?:\s=\s|∈|∇)[^\x60\n]*\x60/.test(content)) report('inline formula needs display LaTeX');
 }
-function references(source, tokens) {
-  const refs = markdown.walkTokens(tokens, ({ type, href, text }) => type === 'link' || type === 'image'
-    ? [{ href, image: type === 'image', alt: text }] : []);
+const markdownRefs = tokens => markdown.walkTokens(tokens, ({ type, href, text }) => type === 'link' || type === 'image'
+  ? [{ href, image: type === 'image', alt: text }] : []);
+function references(source, body, whole) {
+  const refs = markdownRefs(body);
+  if (whole !== body) {
+    const group = tokens => Map.groupBy(tokens, ref => JSON.stringify(ref));
+    const counts = group(refs);
+    for (const [key, occurrences] of group(markdownRefs(whole))) refs.push(...occurrences.slice(counts.get(key)?.length ?? 0));
+  }
   for (const [tag] of source.matchAll(/<(?:a|img|source|video)\b[^>]*?\b(?:href|src|poster)=["'][^"']+["'][^>]*>/g))
     for (const [, href] of tag.matchAll(/\b(?:href|src|poster)=["']([^"']+)["']/g))
       refs.push({ href, image: tag.startsWith('<img'), alt: /\balt=["']([^"']*)/.exec(tag)?.[1] });
   return refs;
 }
 function splitPage(source) {
-  const header = /^(---\r?\n)([\s\S]*?)^(---(?:\r?\n|$))/m.exec(source);
-  if (header?.index !== 0) return { meta: '', body: source };
-  const [full, open, meta, close] = header;
+  const header = /^(---\r?\n)([\s\S]*?)^(---(?:\r?\n|$))/m.exec(source), [full = '', open, meta = '', close] = header?.index === 0 ? header : [];
   return { open, meta, close, body: source.slice(full.length) };
 }
-function resolve(files, dirs, target) {
-  let at = '.', hops = 0;
+function resolve(files, dirs, target, materialize) {
   const parts = target.split('/').reverse();
+  let at = '.', hops = 0;
   while (parts.length) {
     const part = parts.pop();
     if (!dirs.has(at)) return;
+    materialize?.(at);
     if (!part || part === '.') continue;
     at = path.posix.join(at, part);
     if (at === '..') return;
-    const link = files.get(at)?.link;
-    if (link === undefined) continue;
-    if (!link || link.includes('\uFFFD') || link.startsWith('/') || ++hops > 40) return;
+    const bytes = files.get(at)?.link;
+    if (!bytes) continue;
+    const link = utf8.decode(bytes);
+    if (!link || forbidden.test(link) || ++hops > 40) return;
+    materialize?.(at, bytes, true);
     at = path.posix.dirname(at);
     parts.push(...link.split('/').reverse());
   }
-  if (files.get(at)?.bytes || dirs.has(at)) return at;
-}
-function docLinks(files, dirs, file, refs, readPage, add) {
-  for (const { href, image, alt } of refs) {
-    if (image && !alt?.trim()) add('image lacks description');
-    if (/^(?:https?:|mailto:)/.test(href)) continue;
-    try {
-      const { target, hash } = localTarget(file, href);
-      const real = !/[\x00-\x1f\\]/.test(target) && resolve(files, dirs, target);
-      if (!real) add('missing local target ' + href);
-      else if (hash && markdownPage(target) && !readPage(real).anchors.has(hash))
-        add('missing fragment ' + href);
-    } catch {
-      add('invalid local link ' + href);
-    }
-  }
+  return files.get(at)?.bytes && at;
 }
 function freshness(files, file, meta) {
-  const rows = meta.split(/(?<=\n)/);
-  const keys = Map.groupBy(rows.keys(), index => /^(hull_files|hull_hash)[ \t]*:/.exec(rows[index])?.[1]);
-  const starts = keys.get('hull_files'), hashes = keys.get('hull_hash') ?? [];
-  if (!starts) return null;
-  const [index] = starts, inputs = [];
-  assert(starts.length === 1 && hashes.length <= 1 && /^hull_files:[ \t]*\r?\n$/.test(rows[index]),
+  const rows = meta.split(/(?<=\n)/), keys = Map.groupBy(rows.keys(), index => /^(hull_files|hull_hash)[ \t]*:/.exec(rows[index])?.[1]);
+  const [index, ...extra] = keys.get('hull_files') ?? [], hashes = keys.get('hull_hash') ?? [], inputs = [];
+  if (index === undefined) return null;
+  assert(!extra.length && hashes.length <= 1 && /^hull_files:[ \t]*\r?\n$/.test(rows[index]),
     'expected one hull_files block list and at most one hull_hash');
   for (const row of rows.slice(index + 1)) {
     if (/^\s*(?:#|$)/.test(row)) continue;
     if (/^(?!\s|-(?:\s|$)).+?:(?:\s|$)/.test(row)) break;
     const item = /^ *-[ \t]+(.+?)\s*$/.exec(row);
-    if (!item) throw new Error('expected a file path on each hull_files list row');
+    assert(item, 'expected a file path on each hull_files list row');
     inputs.push(item[1].startsWith('"') ? JSON.parse(item[1]) : item[1]);
   }
-  if (!inputs.length) throw new Error('hull_files requires at least one path');
+  assert(inputs.length, 'hull_files requires at least one path');
   const hash = createHash('sha256');
   for (const input of [...new Set(inputs)].sort()) {
     assert(relative(input) && input !== file && files.get(input)?.bytes, 'invalid or missing described file ' + input);
@@ -293,34 +515,61 @@ function freshness(files, file, meta) {
   }
   return { line: 'hull_hash: ' + hash.digest('hex'), rows, index: hashes[0] ?? rows.length };
 }
-function documentation(files, entries, ownersOf, add) {
-  const claims = new Set(entries.map(([, component]) => component.page));
+function documentation(files, entries, ownersOf, add, root, projection) {
+  const claims = new Set(entries.map(([, component]) => component.page)), cache = new Map(), dirs = new Set(['.']), written = new Set();
   for (const [name, { page }] of entries) if (!files.get(page)?.bytes) add('missing_page', name, page, [name]);
-  const cache = new Map(), dirs = new Set(['.']);
-  for (const file of files.keys()) for (let dir = path.posix.dirname(file); !dirs.has(dir); dir = path.posix.dirname(dir))
-    dirs.add(dir);
+  for (const file of files.keys()) for (let dir = path.posix.dirname(file); !dirs.has(dir); dir = path.posix.dirname(dir)) dirs.add(dir);
+  const materialize = projection ? (file, bytes, link) => {
+    if (written.has(file)) return;
+    const destination = path.join(root(), file);
+    fs.mkdirSync(bytes ? path.dirname(destination) : destination, { recursive: true });
+    if (link) fs.symlinkSync(bytes, destination);
+    else if (bytes) fs.writeFileSync(destination, bytes, { flag: 'wx' });
+    written.add(file);
+  } : undefined;
+  const headingsOf = tokens => tokens.filter(token => token.type === 'heading');
+  const ids = headings => new Set([...Map.groupBy(headings, token => slug(token.text))]
+    .flatMap(([id, group]) => group.map((_, i) => i ? id + '-' + i : id)));
   function readPage(file) {
     if (cache.has(file)) return cache.get(file);
-    const { meta, body } = splitPage(text(files, file)), tokens = markdown.lexer(body);
-    const headings = tokens.filter(token => token.type === 'heading');
-    const groups = Map.groupBy(headings, token => slug(token.text));
-    const anchors = new Set([...groups].flatMap(([id, group]) => group.map((_, i) => i ? id + '-' + i : id)));
-    return cache.set(file, { meta, body, tokens, headings, anchors, refs: references(body, tokens) }).get(file);
+    const source = utf8.decode(files.get(file).bytes), { meta, body } = splitPage(source);
+    const tokens = markdown.lexer(body), whole = source === body ? tokens : markdown.lexer(source);
+    const headings = headingsOf(tokens), visible = ids(headings), anchors = whole === tokens ? visible : visible.intersection(ids(headingsOf(whole)));
+    return cache.set(file, { meta, body, tokens, headings, anchors, refs: references(source, tokens, whole) }).get(file);
   }
   for (const file of union(dirs, files).values().filter(markdownPage)) {
-    if (!files.get(file)?.bytes) { add('link', file, 'expected regular Markdown source'); continue; }
+    const broken = detail => add('link', file, detail);
+    if (!files.get(file)?.bytes) { broken('expected regular Markdown source'); continue; }
     if (!claims.has(file) && !ownersOf(file).length) add('orphan_page', file);
-    const { meta, body, tokens, headings, refs } = readPage(file);
+    let page;
+    try { page = readPage(file); } catch (error) { broken(error.message); continue; }
+    const { meta, body, tokens, headings, refs } = page;
     const content = body.replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '');
     prose(content, content === body ? tokens : null, detail => add('prose', file, detail));
     if (headings.filter(h => h.depth === 1).length !== 1) add('prose', file, 'expected one H1');
     for (let i = 1; i < headings.length; i++) if (headings[i].depth > headings[i - 1].depth + 1)
       add('prose', file, 'skipped heading level: ' + headings[i].text);
-    docLinks(files, dirs, file, refs, readPage, detail => add('link', file, detail));
+    for (const { href, image, alt } of refs) {
+      if (image && !alt?.trim()) broken('image lacks description');
+      if (/^(?:https?:|mailto:)/.test(href)) continue;
+      try {
+        const [location, fragment = ''] = href.split('#');
+        const decoded = decodeURIComponent(location.split('?')[0]), hash = decodeURIComponent(fragment);
+        if (decoded.startsWith('/') || forbidden.test(decoded)) throw new Error('invalid local path');
+        const target = location ? path.posix.join(path.posix.dirname(file), decoded) : file, real = resolve(files, dirs, target, materialize);
+        if (!real) throw new Error('missing local target');
+        const { bytes } = files.get(real);
+        materialize?.(real, bytes);
+        const directory = root(), operand = path.join(directory, target), canonical = path.join(directory, real);
+        if (!fs.existsSync(operand) || fs.realpathSync.native(operand) !== canonical ||
+          !fs.statSync(operand).isFile() || !fs.readFileSync(operand).equals(bytes)) throw new Error('unverified local target');
+        const anchors = (markdownPage(target) || markdownPage(real)) && readPage(real).anchors;
+        if (hash && markdownPage(target) && !anchors.has(hash)) throw new Error('missing fragment');
+      } catch (error) { broken((error.code ?? error.message) + ' ' + href); }
+    }
     try {
       const stamp = freshness(files, file, meta);
-      if (stamp && stamp.rows[stamp.index]?.trimEnd() !== stamp.line)
-        add('stale_page', file, 'missing or mismatched hull_hash');
+      if (stamp && stamp.rows[stamp.index]?.trimEnd() !== stamp.line) add('stale_page', file, 'missing or mismatched hull_hash');
     } catch (error) { add('stale_page', file, error.message); }
   }
 }
@@ -336,20 +585,17 @@ function checkLoosening(before, after, fail) {
       checkCoverage(component.production, previous.production, name + ' adds production path ');
       checkCoverage(previous.tests, component.tests, name + ' drops test path ');
     }
-    for (const file of component.nonhandwritten ?? []) if (!previous?.nonhandwritten?.has(file))
-      fail(name + ' adds nonhandwritten path ' + file);
+    for (const file of component.nonhandwritten ?? []) if (!previous?.nonhandwritten?.has(file)) fail(name + ' adds nonhandwritten path ' + file);
     checkCoverage(component.paths, previous?.paths ?? priorPaths, name + ' adds path ');
   }
 }
 function moves(before, after) {
-  function* uniqueChanges(files, other) {
-    for (const [id, paths] of Map.groupBy(files.keys(), file => contentId(files.get(file))))
-      if (paths.length === 1 && !other.has(paths[0])) yield [id, paths[0]];
-  }
+  const uniqueChanges = (files, other) => Map.groupBy(files.keys(), file => contentId(files.get(file))).entries()
+    .filter(([, paths]) => paths.length === 1 && !other.has(paths[0])).map(([id, [file]]) => [id, file]);
   const old = new Map(uniqueChanges(before, after));
   return new Map(uniqueChanges(after, before).filter(([id]) => old.has(id)).map(([id, file]) => [file, old.get(id)]));
 }
-function measure(files, map, facts, moved = new Map(), record) {
+function measure(files, map, facts, repo, projection, moved = new Map(), record) {
   const entries = Object.keys(map.components).sort().map(name => [name, map.components[name]]);
   const ownersOf = file => entries.filter(([, component]) => matches(component.paths, file)).map(([name]) => name);
   const totals = { structure: 0, docs: 0, duplicateOwners: 0, reachIns: 0, components: entries.length };
@@ -357,55 +603,49 @@ function measure(files, map, facts, moved = new Map(), record) {
   const report = category => (kind, subject, detail, owners) => {
     if (totals[category] !== null) totals[category]++;
     if (kind === 'unverified_coverage') totals.reachIns = null;
-    const rule = category + '/' + kind;
-    const identity = rule + ' ' + JSON.stringify([
-      owners ? [...new Set(owners)].sort() : ownersOf(subject), owners ? subject : moved.get(subject) ?? subject,
-    ]);
+    const rule = category + '/' + kind, address = owners || category === 'docs' ? subject : moved.get(subject) ?? subject;
+    const identity = rule + ' ' + JSON.stringify([owners ? [...new Set(owners)].sort() : ownersOf(subject), address]);
     findings[identity] = (findings[identity] ?? 0) + 1;
     record?.(rule, JSON.stringify(subject), detail ?? '');
   };
   boundaries(entries, map.components, report);
   const components = structure(files, map.components, entries, ownersOf, report('structure'));
-  documentation(files, entries, ownersOf, report('docs'));
-  Object.assign(facts, { totals, findings });
+  Object.assign(facts, { totals, findings, useCoverage: { basis: 'declared', uncheckedCallerInventories: entries.length } });
+  let temporary;
+  const root = () => projection ? temporary ??= fs.mkdtempSync(path.join(repo, '.hull-links-')) : repo;
+  try { documentation(files, entries, ownersOf, report('docs'), root, projection); }
+  finally { if (temporary) fs.rmSync(temporary, { recursive: true, force: true }); }
   return components;
 }
 function atomicWrite(file, content) {
-  const current = fs.lstatSync(file, { throwIfNoEntry: false });
+  const current = fs.lstatSync(file, { throwIfNoEntry: false }), temp = file + '.' + randomUUID() + '.tmp';
   if (current) regularFile(file, current.isFile());
-  const temp = file + '.' + randomUUID() + '.tmp';
   try {
     fs.writeFileSync(temp, content, { flag: 'wx', mode: current ? current.mode & 0o777 : 0o666 });
     if (current) fs.chmodSync(temp, current.mode & 0o777);
     fs.renameSync(temp, file);
-  } finally {
-    fs.rmSync(temp, { force: true });
-  }
+  } finally { fs.rmSync(temp, { force: true }); }
 }
 function stampPages(root, files, requested) {
   requested.map(file => {
     if (!markdownPage(file) || !files.get(file)?.bytes) throw new Error('expected a maintained Markdown page: ' + file);
     const { open, meta, close, body } = splitPage(text(files, file));
     const stamp = freshness(files, file, meta);
-    if (!stamp) throw new Error('no hull_files list in ' + file);
     stamp.rows[stamp.index] = stamp.line + (open.endsWith('\r\n') ? '\r\n' : '\n');
     return [path.join(root, file), open + stamp.rows.join('') + close + body];
   }).forEach(([file, content]) => atomicWrite(file, content));
 }
-
-function main(verb, tail, receipt) {
+async function main(verb, tail, receipt) {
   const options = new Map(), pages = [], tokens = tail.values();
   for (const arg of tokens) {
     if (arg.startsWith('--')) {
       const { value } = tokens.next();
-      assert(['--root', '--state', '--base'].includes(arg) && value && !value.startsWith('--') && !options.has(arg),
-        'invalid option ' + arg);
+      assert(['--root', '--state', '--base'].includes(arg) && value && !value.startsWith('--') && !options.has(arg), 'invalid option ' + arg);
       options.set(arg, value);
     } else pages.push(arg);
   }
   const ref = options.get('--base'), alternate = options.get('--state');
-  assert(['check', 'init', 'stamp'].includes(verb) && (verb === 'stamp') === Boolean(pages.length) &&
-    (!alternate || verb === 'init') && (!ref || verb === 'check'),
+  assert(['check', 'init', 'stamp'].includes(verb) && (verb === 'stamp') === Boolean(pages.length) && (!alternate || verb === 'init') && (!ref || verb === 'check'),
     'usage: hull.mjs check [--base REF] | init [--state DIR] | stamp PAGE... (each accepts --root DIR)');
   const repo = fs.realpathSync(git(path.resolve(options.get('--root') ?? '.'), ['rev-parse', '--show-toplevel']).trim());
   if (receipt) receipt.checker = digestOf({ bytes: fs.readFileSync(new URL(import.meta.url)) });
@@ -415,7 +655,11 @@ function main(verb, tail, receipt) {
   const tree = ref && (receipt.candidate.tree = git(repo, ['merge-tree', '--write-tree', target, head]).trim());
   const state = path.resolve(alternate ?? path.join(repo, '.hull')), stateMap = path.join(state, 'map.toml');
   if (!tree && !alternate && fs.realpathSync(state) !== state) throw new Error('.hull must be a project directory');
-  const files = inventory(repo, tree, Boolean(receipt)), before = base && inventory(repo, base, true);
+  let incomplete = false;
+  const lost = error => { incomplete = true; record(diagnostic(error)); };
+  const collect = snapshot => { try { return inventory(repo, snapshot, lost); } catch (error) { lost(error); return new Map(); } };
+  const files = collect(tree), before = base && collect(base);
+  assert(receipt || !incomplete, 'incomplete inventory');
   const candidate = receipt?.candidate ?? {};
   if (receipt) {
     if (before) receipt.paths = [...union(before, files)].filter(file => fileId(before.get(file)) !== fileId(files.get(file))).sort();
@@ -427,26 +671,39 @@ function main(verb, tail, receipt) {
   if (alternate) regularFile(stateMap, fs.lstatSync(stateMap).isFile());
   const map = parseMap(alternate ? fs.readFileSync(stateMap, 'utf8') : text(files, mapFile), files);
   if (verb === 'stamp') return stampPages(repo, files, pages);
-  if (before && !before.has(mapFile) && before.has(scoreFile)) throw new Error('accepted tree lacks ' + mapFile);
-  const priorMap = before?.has(mapFile) && parseMap(text(before, mapFile), before, map.components);
-  const previous = priorMap && measure(before, priorMap, receipt.base);
-  const current = measure(files, map, candidate, previous ? moves(before, files) : undefined, record);
+  const adoption = !before?.has(mapFile);
+  await price(files, map.components);
+  const current = measure(files, map, candidate, repo, Boolean(tree), adoption ? undefined : moves(before, files), record);
+  const priorMap = adoption ? noMap : parseMap(text(before, mapFile), before, map.components);
+  if (before && adoption) {
+    assert.equal(git(repo, ['rev-parse', '--is-shallow-repository']).trim(), 'false', 'incomplete target history');
+    const walk = (...args) => git(repo, ['-c', 'core.commitGraph=false', 'rev-list', ...args]);
+    walk('--objects', '--filter=blob:none', '--missing=error', '--quiet', target);
+    assert(!walk('-1', '--full-history', target, '--', mapFile), 'target history contains ' + mapFile);
+  }
+  if (!adoption) await price(before, priorMap.components);
+  const previous = adoption ? new Map() : measure(before, priorMap, receipt.base, repo, true);
   if (!receipt) {
-    const coverage = candidate.totals.reachIns === null ? 'unverified' : 'declared';
-    record('COVERAGE ' + coverage + '\nSCORE ' + JSON.stringify(candidate.totals));
+    record('COVERAGE ' + JSON.stringify(candidate.useCoverage) + '\nSCORE ' + JSON.stringify(candidate.totals));
     return atomicWrite(path.join(state, 'score.json'),
       JSON.stringify({ ...candidate.totals, identities: candidate.findings }, null, 2) + '\n');
   }
-  if (candidate.totals.reachIns === null) process.exitCode = 1;
-  if (!previous) return;
+  if (!before) return;
   receipt.deltas = Object.fromEntries([...union(previous, current)].sort().map(name => {
     const before = previous.get(name) ?? {}, after = current.get(name) ?? {};
     return [name, Object.fromEntries(['total', 'production', 'tests'].map(key => [key, (after[key] ?? 0) - (before[key] ?? 0)]))];
   }));
-  const fail = message => { record(message); process.exitCode = 1; };
+  let verdict = 'pass';
+  const fail = message => { record(message); verdict = 'fail'; };
   const policy = component => component?.budget ?? (component ? 'production:' + component.productionbudget : null);
   const changes = Object.keys(receipt.deltas).map(name => [name, policy(priorMap.components[name]), policy(map.components[name])])
     .filter(([, old, next]) => old !== next);
+  const excess = name => Math.max((previous.get(name)?.tests ?? 0) - (previous.get(name)?.production ?? 0), 0);
+  const limit = (name, component) => component?.testexcess ?? excess(name);
+  for (const name of current.keys()) {
+    const was = limit(name, priorMap.components[name]), next = map.components[name].testexcess;
+    if (next > was) changes.push([name, 'testexcess:' + was, 'testexcess:' + next]);
+  }
   if (changes.length) {
     const edge = receipt.budget = { parent: target, candidate: head, tree, checker: receipt.checker, changes };
     const tag = 'hull-budget/' + target + '/' + head;
@@ -455,44 +712,49 @@ function main(verb, tail, receipt) {
     const prefix = JSON.stringify(edge) + ' ', key = process.env.HULL_REVIEW_KEY;
     if (tree && tagged === head && key && body.startsWith(prefix) && body.slice(prefix.length).trim() &&
       verify(null, Buffer.from(body), key, Buffer.from(signature, 'base64'))) record('Hull-Budget: ' + tag + ' ' + note);
-    else fail('LOOSENED budget requires signed review');
+    else if (!adoption || current.values().some(owner => owner.spare) || changes.some(([, , next]) => String(next).startsWith('testexcess:'))) fail('LOOSENED budget requires signed review');
   }
-  for (const [name, { production, tests }] of current) {
+  for (const [name, { production, tests, spare }] of current) {
+    const allowed = map.components[name].testexcess ?? excess(name);
+    if (tests - production > allowed) fail('REGRESSION test_proportion ' + name + ' ' + allowed + ' -> ' + (tests - production));
     const cap = map.components[name].productionbudget;
-    if (cap !== undefined && (production > cap || tests > production)) fail('LOOSENED production budget contract ' + name);
+    if (cap !== undefined && production > cap) fail('LOOSENED production budget contract ' + name);
+    else if (adoption && spare < 0) fail('ADOPTION charge exceeds budget ' + name);
   }
   const mapOnly = receipt.base.map !== candidate.map &&
     !receipt.paths.some(file => file !== mapFile && file !== scoreFile &&
       matches(priorMap.declaredProduction, file) && contentId(before.get(file)) !== contentId(files.get(file)));
-  checkLoosening(priorMap, map, message => fail('LOOSENED ' + message));
+  if (!adoption) checkLoosening(priorMap, map, message => fail('LOOSENED ' + message));
+  if (mapOnly) for (const [caller, { uses }] of Object.entries(priorMap.components))
+    for (const [token, owner] of uses ?? []) if (owner && map.components[caller]?.uses?.get(token) !== owner)
+      fail('LOOSENED use binding ' + JSON.stringify([caller, token, owner]));
   for (const [identity, amount] of Object.entries(candidate.findings)) {
-    const limit = receipt.base.findings[identity] ?? 0;
+    const limit = (receipt.base.findings ?? candidate.findings)[identity] ?? 0;
     if (amount > limit) fail((limit ? 'INCREASED ' : 'NEW ') + identity + ' ' + limit + ' -> ' + amount);
   }
   for (const [category, value] of Object.entries(candidate.totals)) {
-    const limit = receipt.base.totals[category];
+    const limit = (receipt.base.totals ?? candidate.totals)[category];
     if (value === null || limit === null) continue;
     if (value > limit) fail('REGRESSION ' + category + ' ' + limit + ' -> ' + value);
     if (mapOnly && value < limit && ['duplicateOwners', 'reachIns', 'components'].includes(category))
       fail('LOOSENED ' + category + ' ' + limit + ' -> ' + value + ' without changing implementation');
   }
-  if (candidate.tree && receipt.base.totals.reachIns !== null && candidate.totals.reachIns !== null)
-    receipt.verdict = process.exitCode ? 'fail' : 'pass';
+  if (!incomplete && candidate.tree && receipt.base.totals?.reachIns !== null && candidate.totals.reachIns !== null) receipt.verdict = verdict;
 }
-
+const diagnostic = error => error.stderr?.toString().trim() || error.stdout?.toString().trim() || error.message;
 const [verb = 'check', ...tail] = process.argv.slice(2);
 const snapshot = () => ({ tree: null, map: null, findings: null, totals: null });
 const receipt = verb === 'check' && {
-  checker: null, base: snapshot(), candidate: snapshot(), paths: null, deltas: null,
-  verdict: 'unknown', diagnostics: [],
+  checker: null, base: snapshot(), candidate: snapshot(), paths: null, deltas: null, verdict: 'unknown', diagnostics: [],
 };
 const record = receipt ? (...parts) => receipt.diagnostics.push(parts.join(' ').trimEnd()) : console.log;
-try {
-  main(verb, tail, receipt);
-} catch (error) {
-  const message = error.stderr?.toString().trim() || error.stdout?.toString().trim() || error.message;
-  if (receipt) receipt.diagnostics.push(message);
-  else console.error(message);
-  process.exitCode = 1;
+if (import.meta.filename === fs.realpathSync(process.argv[1])) {
+  try { await main(verb, tail, receipt); } catch (error) {
+    (receipt ? record : console.error)(diagnostic(error));
+    process.exitCode = 1;
+  }
+  if (receipt) {
+    process.exitCode = Number(receipt.verdict !== 'pass');
+    console.log(JSON.stringify(receipt));
+  }
 }
-if (receipt) console.log(JSON.stringify(receipt));

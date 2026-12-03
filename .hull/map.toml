@@ -9,7 +9,7 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 1232 # Claim, bound and settle the pinned shadow judge.
+budget = 10172 # Claim, bound and settle the pinned shadow judge.
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"
@@ -21,5 +21,5 @@ config = [".github/workflows/hull.yml#jobs.score"]
 deps = []
 public = ["command:node .hull/hull.mjs check"]
 uses = []
-budget = 520 # Match the measured size of the byte-identical upstream refresh.
+budget = 5954 # Match the measured size of the byte-identical upstream refresh.
 page = "README.md"
