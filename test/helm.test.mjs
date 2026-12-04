@@ -865,3 +865,53 @@ test('terminal peer rows free their slot and stay terminal', async () => {
     equal((await f.check({ ...emptyAt(100), policy: { ...firstObservation.policy, slots: 1 } }, request('b'))).reason, 'admit');
   }
 });
+test('SR-1 and hook events form one priced run, and the clock needs its cursor, drop count and grant marks', async () => {
+  const f = await pair(), poll = (roster, journal) => observe(130, roster, journal);
+  await f.check(emptyAt(0, { patch: { cycle_started_at: 0 } }), req);
+  for (const [input, expected] of [
+    ...[109, undefined].map(start_latest => [poll(runA, [a1, ['a', 'run_started', 109, { start: 111, start_latest }]]), noClock]),
+    [world([start(0)], 130), 130], [poll(runA, [a1, sr]), 20], ...[105, 115].map(at => [poll([running('a', at)], [start(at), sr]), 21]),
+    [poll([running('a', 5)], [start(0), start(5)]), noClock], [poll(stopped, [...closed, ['a', 'run_ended', 125]]), 10],
+    [poll(stopped, [sr, ['a', 'run_ended', 120], stop(121)]), 11], [emptyAt(130, { first: 6 }), noClock],
+    [emptyAt(130, { cut: { dropped: undefined } }), noClock], [observe(130, [], [['z', 'idle', 90]], { first: 5 }), noClock], [emptyAt(130, { cut: { open_gaps: [{ session_id: 'b' }] } }), 0],
+  ]) {
+    const { reason, spent } = await f.check(input, null);
+    equal(expected === noClock ? reason : spent, expected);
+  }
+});
+test('a terminal grant keeps its slot only while its own sid runs', async () => {
+  const f = await pair(), shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
+  await f.enroll([{ ...shadowTask, state: 'landed', shadow }], 1, peer);
+  const own = observe(100, [running('z', 95)], [start(95, 'z')]);
+  own.policy.slots = 1;
+  const other = observe(100, [running('x', 95)], [], { cut: { open_gaps: [{ session_id: 'z' }] } });
+  for (const [input, expected] of [[own, 'reservation'], [other, 'admit']]) equal((await f.check(input, nextRequest)).reason, expected);
+});
+test('admission binds a declared null tree, pricing time, used share, horizon and the pace schema', async () => {
+  const declaration = { ...shadowTask.declaration, tree: null }, f = await enrolledFixture([{ ...shadowTask, declaration }]), g = await pair();
+  await f.write(1, { ...approval, declaration });
+  for (const change of [{ gross: -1 }, { gross: null }, { edges: [1] }, { edges: [1, null] }])
+    await rejects(g.check(edit(emptyAt(100), i => Object.assign(i.policy.accounts[account].windows.seven_day, change)), null), /invalid bootstrap policy/);
+  equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, 'evidence');
+  for (const [input, expected, id] of [[{ ...firstObservation, pricedAt: 101 }, unknownPolicy], [{ ...firstObservation, pricedAt: 99 }, 'admit', 'd'],
+    [emptyAt(100, { used: 10, gross: 20 }), 'pacing'], [emptyAt(950, { gross: 18 }), 'admit'], ...[1000, 1001].map(now => [emptyAt(now), unknownPolicy, 'c'])])
+    equal((await g.check(input, request(id))).reason, expected);
+});
+test('a reviewer signature promotes a ready task to reviewed', async () => {
+  const f = await enrolledFixture([{ ...task, state: 'ready' }]);
+  await f.write(1, { ...approval, declaration: proof, result }, { role: 'reviewer', subject: 'review' });
+  equal(f.row.state, 'reviewed');
+});
+test('a replayed landing receipt lands only once the target holds it', async () => {
+  const f = fixture(), input = { kind: 'land', review: approvalId };
+  await f.enroll([{ ...task, state: 'reviewed', actions: [{ id: 'land', digest: sha(input), input,
+    plan: { kind: 'land', ref: 'main', expected: previous, result } }] }], 1, lead,
+    () => ({ ...lead, action: () => [lead.subject, agent, 'land', 'turn', 'land', 'k'] }));
+  let target;
+  f.host.native = () => ({ lookup: binding => tag(binding, result), target: binding => tag(binding, target) });
+  for (const [head, receipt, state] of [[previous, undefined, 'reviewed'], [result, result, 'landed']]) {
+    target = head;
+    equal(await f.act(input, 'land', { role: 'replay', subject: 'scheduler', issuer: lead.subject, legacy: 'k' }), receipt);
+    equal(f.row.state, state);
+  }
+});
