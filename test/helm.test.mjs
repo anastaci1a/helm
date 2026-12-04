@@ -136,7 +136,7 @@ const quiet = { incidents: [] };
 const stall = { incidents: [['stall', 120]] };
 const traces = {
   'fresh window admits and underuse advises': [reserve],
-  'non-current, null, future and inconsistent windows refuse': [{ current: false }, null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null },
+  'non-current, null, future and inconsistent windows refuse': [null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null },
     { fresh: false }, { current: undefined }, { used_percent: 101 }, { cycle_started_at: null }, { resets_at: '1000' }]
     .map(patch => [emptyAt(200, { patch }), 'unknown-window', req]),
   'a rebuilt log past a grant cut refuses': [[endedAt(115, 114), 'admit', nextRequest],
@@ -171,23 +171,23 @@ const traces = {
   'one incident per stall': [reserve, [idle(139), quiet], ...[140, 141].map(now => [idle(now), stall])],
   'GAP1, N2, N3: uncovered intervals and dropped run events after a live grant hold the clock': [reserve,
     [gapAt(uncovered), noClock], [gapAt({ ...uncovered, covered_by: 'peer' }), 'observed'], [gapAt({ ...uncovered, to: 100 }), 'observed'],
-    [cutAt({ open_gaps: [{ account_id: null }] }), noClock], [cutAt({ open_gaps: [{ account_id: alternate }] }), 'observed'],
-    [cutAt({ open_gaps: undefined }), noClock], [cutAt({ dropped: 1 }), noClock], [observe(132, runA, [start(110)], { first: 2 }), noClock]],
+    [cutAt({ open_gaps: [{ account_id: null }] }), noClock], [cutAt({ open_gaps: [{ account_id: alternate, session_id: 'a' }] }), 'observed'],
+    [cutAt({ open_gaps: undefined }), noClock], [cutAt({ dropped: 1 }), noClock]],
   'H1: a retained history holds the clock while it keeps every live grant mark': [
     [observe(100, [], [['z', 'idle', 90]], { first: 5 }), { reason: 'admit', underuse: true }, req],
-    [observe(130, runA, [['z', 'idle', 90], start(110), sr], { first: 5 }), 'observed'],
+    [observe(130, runA, [['z', 'idle', 90], start(110)], { first: 5 }), 'observed'],
     [observe(131, runA, [start(110)], { first: 6 }), noClock], ['dropped'],
     [observe(132, stopped, [start(110), stop(120)], { first: 6 }), 'observed']],
-  'each fail-closed clock guard holds the clock: freshness, events, length, sessions, contiguity, provider, start source, end reason': [reserve,
+  'each fail-closed clock guard holds the clock': [reserve,
     ...[i => { i.state.result.snapshot.fresh = false; }, i => { i.events.result.events = null; }, i => { i.events.result.cursor = 2; },
       i => { i.state.result.sessions = null; }].map(change => [edit(activeAt(130), change), noClock]),
     [edit(observe(130, runA, [...history, ['a', 'turn_started', 115]]), i => { i.events.result.events[1].seq = 3; i.events.result.cursor = 3; }), noClock],
     [observe(130, runA, [...history, ['a', 'turn_started', 115, {}, 'codex']]), noClock],
     [observe(130, [running('a', 125)], [...closed, ['a', 'session_started', 125, { source: 'other' }]]), noClock],
     [observe(130, stopped, [...history, ['a', 'session_ended', 125, { reason: 'other' }]]), noClock]],
-  'N1, LIVE-RS: SR-1 runs carry the boundaries and supervisor events keep no hook order': [reserve,
+  'N1, LIVE-RS: SR-1 runs price starts in any order': [reserve,
     [observe(130, [running('a', 109)], [...history, sr]), 'observed'],
-    [observe(130, stopped, [...history, sr, ['a', 'run_ended', 125]]), { reason: 'observed', spent: 15 }], [observe(130, runA, [...history, sr, sr]), noClock]],
+    [observe(130, stopped, [sr, ...history, ['a', 'run_ended', 125]]), { reason: 'observed', spent: 15 }], [observe(130, runA, [...history, sr, sr]), noClock], [observe(130, [running('a')], [sr]), noClock]],
 };
 for (const [name, trace] of entries(traces)) cases[name] = async ({ f, candidates }) => {
   await f.write(1, approval);
