@@ -166,8 +166,7 @@ function admission(task, rows, { now, pricedAt = now, request: { id, account, sc
   let underuse = false;
   for (const [name, window] of windows) {
     const pace = pacing?.[name];
-    if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent) || !ordered(0, pace.gross) ||
-        pace.edges?.length !== 2 || ![...pace.edges, pace.until].every(Number.isFinite)) return 'unknown-policy';
+    if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent)) return 'unknown-policy';
     const horizon = pace.until - now;
     if (horizon <= 0) return 'unknown-policy';
     const cost = window.used_percent + pace.gross + Math.min(horizon, remaining) * rate / 3600;
