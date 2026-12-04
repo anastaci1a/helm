@@ -10,7 +10,7 @@ deps = []
 public = []
 uses = []
 budget = 11588 # Claim, bound and settle the pinned shadow judge.
-testexcess = 1573
+testexcess = 1856
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"
