@@ -915,3 +915,34 @@ test('a replayed landing receipt lands only once the target holds it', async () 
     equal(f.row.state, state);
   }
 });
+function pinClock(rows, grant) {
+  for (const [name, inputs, spent = null] of rows) test(name, async () => {
+    const f = await pair();
+    if (grant) equal((await f.check(firstObservation, grant)).reason, 'admit');
+    for (const input of inputs) {
+      const before = f.bytes, result = await f.check(input, null);
+      deepEqual([result.reason, result.spent], [spent === null ? noClock : 'observed', spent]);
+      if (spent === null) equal(f.bytes, before);
+    }
+  });
+}
+pinClock([
+  ['snapshot fresh must be boolean true', [edit(observe(130), i => { i.state.result.snapshot.fresh = 'true'; })]],
+  ['snapshot current must be boolean true', [emptyAt(130, { current: 'true' })]],
+  ['observation time must be finite', [edit(observe(130), i => { i.state.result.snapshot.observed_at = '130'; })]],
+  ['history needs an array', [edit(observe(130), i => { i.events.result.events = {}; })]],
+  ['sessions need an array', [observe(130, {})]],
+  ['the cursor equals the numeric tail', [0, '1'].map(cursor => edit(activeAt(130), i => { i.events.result.cursor = cursor; }))],
+  ['retained sequence numbers reject duplicates and strings', [1, '2'].map(seq => edit(
+    observe(130, runA, [a1, ['a', 'idle', 115], ['a', 'idle', 120]]), i => { i.events.result.events[1].seq = seq; }))],
+]);
+const startWith = detail => observe(130, [running('a', 120)], [['a', 'session_started', 120, detail]]);
+const endWith = (detail, roster = stopped) => observe(130, roster, [a1, ['a', 'session_ended', 120, detail]]);
+pinClock([
+  ['a tracked event identifies its provider', [undefined, 'other'].map(p => edit(activeAt(130), i => { i.events.result.events[0].provider = p; }))],
+  ['a start needs a source', [startWith({}), observe(130, runA, [a1, ['a', 'session_started', 120]])]],
+  ['resume opens a run', [startWith({ source: 'resume' })], 10],
+  ['an end needs a reason', [endWith({}), endWith({}, runA)]],
+  ['logout closes a run', [endWith({ reason: 'logout' })], 10],
+  ['clear keeps the run open', [endWith({ reason: 'clear' }, runA)], 20],
+], req);
