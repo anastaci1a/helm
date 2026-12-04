@@ -779,3 +779,89 @@ test('an unimported peer, an unregistered book file or a corrupt peer book refus
   writeFileSync(f.host.root + '/book-' + '0'.repeat(64) + '.json', '{}');
   deepEqual(await reason(), noClock);
 });
+test('only the holder releases, and bare references capture but joined HOLD words do not', async () => {
+  const f = await enrolledFixture(), { bind, stop } = f, operator = bind({ role: 'operator' });
+  f.host.native = () => ({});
+  await f.write(1, { id: promiseId, kind: 'promise', state: 'closed', owner: agent });
+  deepEqual([await stop('r', 'task:1 done. promise:1 done. HOLD1HOLD HOLD\u0301HOLD.'), f.book.rows.slice(2).map(({ index }) => index)],
+    [{ resolved: [taskId, promiseId], hold: undefined, correction: null }, [0, 12]]);
+  await operator.hold(f.rev, 'protected');
+  equal((await bind(worker).read(taskId)).holder, 'lead');
+  await rejects(f.act(undefined, undefined, worker), /work held/);
+  await denied(bind().release(f.rev));
+  await operator.release(f.rev);
+  equal(f.row.holder, undefined);
+  await denied(stop('h', 'x', { subject: 'lead' }));
+  await stop('s', 'HOLD now.');
+  await bind().release(f.rev);
+  equal(f.row.hold, undefined);
+});
+test('reviewer signs, reasoned extensions and unsigned imports pass, and bad bootstraps refuse', async () => {
+  const f = fixture();
+  await f.enroll([task, { ...question, state: 'approved' }, { ...approval, declaration: proof, state: 'open' }], 1, lead, row => ({ ...lead, task: row.parent ?? taskId }));
+  equal(await f.write(1, { ...question, state: 'reviewed', deadline: 1800001, reason: 'r' }, worker), 2);
+  for (const role of ['hook', 'scheduler']) equal(await f.bind({ role, subject: agent, action: questionId, now: 0 }).expire(questionId, 0), undefined);
+  await f.write(2, { ...task, state: 'ready' });
+  await f.write(3, { ...approval, declaration: proof, result: 'r' }, { role: 'reviewer', subject: 'review' });
+  equal(f.book.rows[2].approver, 'review');
+  await f.write(4, f.row);
+  for (const [policy, judge] of [[null], [{ ...firstObservation.policy, stallSeconds: -1 }], [, { model: [roster], policy: roster }]])
+    await rejects(f.bind({}, f.reopen(f.archive(policy, judge))).read(taskId), /invalid bootstrap policy/);
+  throws(() => f.bind({}, f.reopen({}, 'null')), /invalid owner registration/);
+  rmSync(f.path);
+  execFileSync('mkfifo', [f.path]);
+  await rejects(f.bind().read(taskId), /unverified file/);
+});
+test('shadow Stop and judge receipts bind protocol, scope, turn and cut', async () => {
+  const f = await enrolledFixture(), { cut, manifest, evidence, stop } = checkedStop(f, f.row);
+  const tasks = new Map([[taskId, { worker: agent, protocol: 'other' }]]);
+  for (const [patch, other, wrong] of [[{ turn: 'x' }], [{ protocol: 'other' }, tasks], [{}, tasks],
+    ...['project', 'lead', 'task', 'reply'].map(key => [{}, undefined, { [key]: 'x' }])]) {
+    f.host.checkedReply = () => ({ ...evidence, ...wrong });
+    await rejects(stop(undefined, patch, other && f.reopen({ tasks: other })), /unbound shadow reply/);
+  }
+  f.host.checkedReply = () => evidence;
+  deepEqual(await stop(), resultHold);
+  const next = f.archive({ ...manifest.policy, slots: 2 }, manifest.judge);
+  f.host.checkedReply = () => ({ ...evidence, config: next.cut });
+  await rejects(stop(undefined, { cut: next.cut }, f.reopen({ cut: next.cut, history: new Map([[cut, roster]]) })), /judge binding changed/);
+  for (const key of ['config', 'model', 'policy', 'complete', 'numeric']) {
+    const x = await queueJudge(f, key);
+    f.host.native = () => ({ lookup: binding => tag(binding, { ...outcome(x, true), ...(key === 'numeric' ? { complete: 1 } : { [key]: roster }) }) });
+    deepEqual(await x.judge(), unavailable);
+  }
+});
+test('protected acts bind result type, pending plans and replay', async () => {
+  const declaration = { ...proof, ref: 'main' }, gated = [];
+  const f = await enrolledFixture([{ ...task, state: 'reviewed', declaration, actions: [{ id: 'p' }] },
+    ...[artifact, [result]].map((result, index) => ({ ...approval, id: 'decision:' + index, declaration, expected: previous, result })),
+    { ...task, id: otherId, actions: [{ id: 'q', plan: 1 }] }]);
+  f.host.native = () => ({ target: binding => tag(binding, previous), gate: (binding, sha) => (gated.push(sha), tag(binding, null)),
+    run: binding => tag(binding, 'done') });
+  for (const review of ['decision:0', 'decision:1']) equal(await f.act({ kind: 'land', review }, 'land'), 'refused');
+  deepEqual(gated, [artifact]);
+  equal(await f.act({ kind: 'land' }, 'p', { role: 'replay', issuer: 'lead' }), undefined);
+  equal(await f.act(undefined, 'w', onOther), 'done');
+  await denied(f.act({ kind: 'x' }, 'x'));
+});
+test('admission reads windows, sids, clear restarts, repeated stalls, accounts and sizes', async () => {
+  const f = await pair(), g = fixture(), other = { ...lead, project: 'other' };
+  equal((await f.check(firstObservation, request('a', 0))).reason, noClock);
+  for (const patch of [{ cycle: 1 }, { cycle: '' }, { used_percent: -1 }]) equal((await f.check(emptyAt(100, { patch }), req)).reason, 'unknown-window');
+  equal((await f.check(observe(100, [running('x', 90)]), req)).reason, 'admit');
+  equal((await f.check(observe(150, runA, [...history, ['a', 'session_started', 125, { source: 'clear' }]]), null)).spent, 40);
+  for (const patch of [null, {}]) await f.check(idle(160, 0, patch), null);
+  equal(f.book.rows.at(-1).reason, 'stall');
+  await g.enroll([{ ...shadowTask, declaration: { ...shadowTask.declaration, size: '1' } }], 1, other);
+  equal((await g.check(firstObservation, null, other)).reason, 'unknown-size');
+});
+test('terminal peer rows free their slot and stay terminal', async () => {
+  const shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
+  for (const state of ['landed', 'closed']) {
+    const f = await pair(), row = { ...shadowTask, state, shadow };
+    await f.enroll([row], 1, peer);
+    await f.write(1, row, peer);
+    await rejects(f.write(2, { ...row, state: 'ready' }, peer), /requires an action receipt/);
+    equal((await f.check({ ...emptyAt(100), policy: { ...firstObservation.policy, slots: 1 } }, request('b'))).reason, 'admit');
+  }
+});
