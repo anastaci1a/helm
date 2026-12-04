@@ -9,8 +9,8 @@ config = [".hull/map.toml#components.helm"]
 deps = []
 public = []
 uses = []
-budget = 12764 # Claim, bound and settle the pinned shadow judge.
-testexcess = 3033
+budget = 12748 # Claim, bound and settle the pinned shadow judge.
+testexcess = 3049
 page = "README.md"
 [components.hull]
 role = "snapshot-ratchet"
