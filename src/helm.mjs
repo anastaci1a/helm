@@ -106,7 +106,7 @@ function spend(grants, runs, t, closed) {
 function clock(books, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history, cut } = events?.result ?? {};
-  const observed = snapshot?.observed_at, dropped = cut?.dropped, first = history?.[0]?.seq ?? 1;
+  const observed = snapshot?.observed_at, dropped = cut?.dropped, first = +cut?.oldest?.seq || 1;
   if (snapshot?.fresh !== true || snapshot.current !== true || !ordered(observed, now) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
       !Array.isArray(history) || (history.at(-1)?.seq ?? 0) !== cursor || !Array.isArray(sessions) || (dropped !== null && dropped?.through_seq !== first - 1) ||
       history.some((event, index) => event.seq !== index + first)) return;

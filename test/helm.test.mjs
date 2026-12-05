@@ -117,7 +117,7 @@ const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, prici
     now, source, policy: { slots, stallSeconds: 20, accounts: fromEntries(accountIds.map(id => [id, pace])) },
     usage: { result: { accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { seven_day } } })) } },
     state: { result: { snapshot: { observed_at: now, fresh: true, current: true, ...snapshot }, sessions } },
-    events: { result: { cursor: events.length + first - 1, gap: false, more: false, events, cut: { open_gaps: [], dropped: null, ...cut }, ...page } },
+    events: { result: { cursor: events.length + first - 1, gap: false, more: false, events, cut: { open_gaps: [], dropped: null, oldest: { seq: first }, ...cut }, ...page } },
   };
 };
 const idle = (now, used, patch, first = 'turn_completed') => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', first, 120], ['a', 'idle', 125]], { used, patch });
@@ -140,7 +140,7 @@ const quiet = { incidents: [] };
 const stall = { incidents: [['stall', 120]] };
 const prefixEvent = ['z', 'idle', 90];
 const prefix = { first: 5 }, lostMark = { first: 6 };
-const retained = dropped => observe(130, runA, [prefixEvent, a1], { ...prefix, cut: { dropped } });
+const retained = cut => observe(130, runA, [prefixEvent, a1], { ...prefix, cut });
 const unknownClock = { reason: noClock, spent: null };
 const observed = spent => ({ reason: 'observed', spent });
 const refusesClock = (...inputs) => inputs.map(input => [input, unknownClock]);
@@ -191,7 +191,7 @@ const traces = {
     ...refusesClock(cutAt({ open_gaps: undefined }), cutAt({ dropped: 1 }))],
   'H2 requires every live grant mark in the retained prefix': [
     [observe(100, [], [prefixEvent], prefix), admitted, req],
-    ...[null, { run_at: 1, through_seq: 4 }, 4, {}, { through_seq: 3 }, { through_seq: 5 }, { through_seq: '4' }].map((dropped, i) => [retained(dropped), i < 2 ? 'observed' : noClock]),
+    ...[null, { run_at: 1, through_seq: 4 }, 4, {}, { through_seq: 3 }, { through_seq: 5 }, { through_seq: '4' }].map((dropped, i) => [retained({ dropped }), i < 2 ? 'observed' : noClock]),
     [activeAt(131, { ...lostMark, cut: { dropped: { through_seq: 5 } } }), noClock],
     [activeAt(131, lostMark), noClock], ['dropped'],
     [observe(132, stopped, closed, lostMark), 'observed']],
@@ -208,9 +208,12 @@ const traces = {
   'snapshot freshness and time types are strict': [{ fresh: 'true' }, { current: 'true' }, { observed_at: '130' }]
     .map(snapshot => [emptyAt({ snapshot }, 130), unknownClock]),
   'history and sessions need arrays': refusesClock(emptyAt({ page: { events: {} } }, 130), observe(130, {})),
-  'the cursor equals the numeric tail': [0, '1'].map(cursor => [activeAt(130, { page: { cursor } }), unknownClock]),
-  'retained sequence numbers reject duplicates and strings': [1, '2'].map(seq => [edit(
-    poll(runA, a1, ['a', 'idle', 115], ['a', 'idle', 120]), i => { i.events.result.events[1].seq = seq; }), unknownClock]),
+  'retained page boundaries': [...refusesClock(...[{ seq: 4 }, { seq: 6 }, null].map(oldest => retained({ oldest })),
+    observe(130, [], [prefixEvent], { first: '5', page: { cursor: '05' } }),
+    ...[0, '1'].map(cursor => activeAt(130, { page: { cursor } })),
+    ...[1, '2'].map(seq => edit(
+      poll(runA, a1, ['a', 'idle', 115], ['a', 'idle', 120]), i => { i.events.result.events[1].seq = seq; }))),
+    [cutAt({ oldest: null }), observed(0)]],
   'a tracked event identifies its provider': [reserve, ...[undefined, 'other'].map(provider =>
     [edit(activeAt(130), i => { i.events.result.events[0].provider = provider; }), unknownClock])],
   'a start needs a source': [reserve, ...refusesClock(startWith({}), poll(runA, a1, ['a', 'session_started', 120]))],
