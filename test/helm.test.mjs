@@ -17,6 +17,7 @@ const promiseId = 'promise:1';
 const question = { id: questionId, kind: 'question', state: 'open', opened: 0, default: 'continue' };
 const denied = run => rejects(run, /scope unavailable/);
 const hash = bytes => createHash('sha256').update(bytes).digest('hex'), sha = value => hash(stringify(value));
+const invalidPolicy = /invalid bootstrap policy/;
 const cases = {
   'record revision, frozen declaration and question expiry': async ({ f }) => {
     const { write, bind, host } = f;
@@ -36,11 +37,11 @@ const cases = {
       [questionId, 1, 1800000]]) await denied(bind({ action, now: at }).expire(questionId, now));
     for (const [now, revision] of [[1799999, undefined], [1800000, 3]]) equal(await bind({ action: questionId, now }).expire(questionId, now), revision);
     deepEqual(f.book.rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
-    const overQuota = observe(100).policy.accounts;
+    const overQuota = emptyAt().policy.accounts;
     overQuota[account].windows.seven_day.quota = 101;
-    for (const patch of [{ slots: 0 }, { stallSeconds: 0.5 }, { accounts: overQuota }]) await rejects(f.check({ ...firstObservation, policy: { ...firstObservation.policy, ...patch } }, null), /invalid bootstrap policy/);
+    for (const patch of [{ slots: 0 }, { stallSeconds: 0.5 }, { accounts: overQuota }]) await rejects(f.check({ ...firstObservation, policy: { ...firstObservation.policy, ...patch } }, null), invalidPolicy);
     const { cut } = f.archive({ ...firstObservation.policy, slots: 1.5 });
-    await rejects(bind({}, f.reopen({ cut })).read(taskId), /invalid bootstrap policy/);
+    await rejects(bind({}, f.reopen({ cut })).read(taskId), invalidPolicy);
     await denied(write(3, { ...task, state: 'reviewed' }));
     await write(3, { ...task, state: 'ready' });
     await write(4, { ...approval, declaration: proof, result: 'r' });
@@ -103,60 +104,75 @@ const running = (id, active_since, account_id = account, activity = 'busy') => (
   live_activity: { state: activity === 'idle' ? 'turn_ended' : 'working' } });
 const stoppedSession = id => ({ id, account_id: account, availability: 'stopped' });
 const stopped = [stoppedSession('a')];
-const start = (at, id = 'a') => [id, 'session_started', at, { source: 'startup' }];
-const stop = (at, id = 'a') => [id, 'session_ended', at, { reason: 'prompt_input_exit' }];
+const start = (at, id = 'a', source = 'startup') => [id, 'session_started', at, { source }];
+const stop = (at, id = 'a', detail = { reason: 'prompt_input_exit' }) => [id, 'session_ended', at, detail];
 const a1 = start(110), history = [a1], closed = [a1, stop(120)], runA = [running('a', 110)];
 const request = (id = 'a', target = account) => ({ id, account: target, ...proof });
-const observe = (now, sessions = [], journal = [], { used = 0, gross = 0, patch = {}, gap = false, more = false, first = 1, cut, current = true } = {}) => {
+const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, pricing, slots = 4, first = 1, cut, snapshot, page } = {}) => {
   const seven_day = patch && { fresh: true, current: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 1000, used_percent: used, ...patch };
-  const pace = { windows: { seven_day: { baseline: used, gross, edges: [used + 18.75, used + 25], until: 1000, cycle: 'week' } } };
+  const pace = { windows: { seven_day: { baseline: used, gross: 0, edges: [used + 18.75, used + 25], until: 1000, cycle: 'week', ...pricing } } };
   const events = journal.map(([session_id, kind, at, detail = {}, provider = 'claude'], index) =>
     ({ seq: index + first, session_id, provider, source: provider === 'claude' && !kind.startsWith('run_') ? 'hook' : 'supervisor', kind, at, detail }));
   return {
-    now, source, policy: { slots: 4, stallSeconds: 20, accounts: fromEntries(accountIds.map(id => [id, pace])) },
+    now, source, policy: { slots, stallSeconds: 20, accounts: fromEntries(accountIds.map(id => [id, pace])) },
     usage: { result: { accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { seven_day } } })) } },
-    state: { result: { snapshot: { observed_at: now, fresh: true, current }, sessions } },
-    events: { result: { cursor: events.length + first - 1, gap, more, events, cut: { open_gaps: [], dropped: null, ...cut } } },
+    state: { result: { snapshot: { observed_at: now, fresh: true, current: true, ...snapshot }, sessions } },
+    events: { result: { cursor: events.length + first - 1, gap: false, more: false, events, cut: { open_gaps: [], dropped: null, ...cut }, ...page } },
   };
 };
 const idle = (now, used, patch, first = 'turn_completed') => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', first, 120], ['a', 'idle', 125]], { used, patch });
-const emptyAt = (now, options) => observe(now, [], [], options);
+const emptyAt = (options, now = 100) => observe(now, [], [], options);
 const req = request(), nextRequest = request('b'), noClock = 'unknown-clock', sr = ['a', 'run_started', 109, { start: 109, start_latest: 111 }];
-const uncovered = { session_id: 'a', to: 119 }, gapAt = gap => observe(130, runA, [...history, ['a', 'run_gap', 120, gap]]);
-const cutAt = cut => observe(131, runA, history, { cut }), edit = (input, change) => (change(input), input);
-const activeAt = now => observe(now, runA, history);
+const uncovered = { session_id: 'a', to: 119 }, edit = (input, change) => (change(input), input);
+const activeAt = (now, options) => observe(now, runA, history, options);
+const poll = (sessions, ...journal) => observe(130, sessions, journal);
+const gapAt = gap => poll(runA, a1, ['a', 'run_gap', 120, gap]), cutAt = cut => activeAt(131, { cut });
 const endedAt = (now, end) => observe(now, stopped, [...history, stop(end)]);
-const firstObservation = observe(100);
-const reserve = [firstObservation, { reason: 'admit', underuse: true }, req];
+const occupied = id => observe(100, [running(id, 90)]);
+const firstObservation = emptyAt();
+const admitted = { reason: 'admit', underuse: true };
+const reserve = [firstObservation, admitted, req];
 const otherTree = { tree: 'other' };
 const evidence = (patch, hullPatch) => [{ ...firstObservation, source: { ...source, ...patch, hull: { ...source.hull, ...hullPatch } } }, 'evidence', req];
 const unknownPolicy = 'unknown-policy';
 const twiceSize = 'twice-size';
 const quiet = { incidents: [] };
 const stall = { incidents: [['stall', 120]] };
+const prefixEvent = ['z', 'idle', 90];
+const prefix = { first: 5 }, lostMark = { first: 6 };
+const retained = dropped => observe(130, runA, [prefixEvent, a1], { ...prefix, cut: { dropped } });
+const unknownClock = { reason: noClock, spent: null };
+const observed = spent => ({ reason: 'observed', spent });
+const refusesClock = (...inputs) => inputs.map(input => [input, unknownClock]);
+const startWith = detail => poll([running('a', 120)], ['a', 'session_started', 120, detail]);
+const endWith = (reason, roster = stopped) => poll(roster, a1, stop(120, req.id, { reason }));
+const delayed = at => ({ ...world([...closed, start(135)], at), now: 160 });
+
 const traces = {
   'fresh window admits and underuse advises': [reserve],
   'non-current, null, future and inconsistent windows refuse': [null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null },
     { fresh: false }, { current: undefined }, { used_percent: 101 }, { cycle_started_at: null }, { resets_at: '1000' }]
-    .map(patch => [emptyAt(200, { patch }), 'unknown-window', req]),
+    .map(patch => [emptyAt({ patch }, 200), 'unknown-window', req]),
   'a rebuilt log past a grant cut refuses': [[endedAt(115, 114), 'admit', nextRequest],
     [endedAt(120, 113), noClock],
       [endedAt(121, 114), 'observed']],
-  'an exhausted weekly window refuses': [[emptyAt(100, { used: 100 }), 'exhausted', req]],
+  'an exhausted weekly window refuses': [[emptyAt({ used: 100 }), 'exhausted', req]],
   'evidence, scope and sid refuse': [evidence({ target: 'other' }, { base: otherTree }),
     evidence({}, { verdict: 'fail' }), ...['base', 'candidate'].map(key => evidence({}, { [key]: otherTree })),
     ...[[], 'unit'].map(passed => evidence({ gate: { ...source.gate, passed } })),
     [firstObservation, 'scope', { ...req, scope: 'other' }],
-    [firstObservation, 'reservation', request('a b')], [observe(100, [running('x', 90)]), 'reservation', request('x')]],
-  'usage below the pace baseline is unknown policy': [[emptyAt(100, { used: 50, patch: { used_percent: 10 } }), unknownPolicy, req]],
-  'accounts without boundaries hold transfers with unknown time': [
-    [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), { reason: noClock, spent: null }, request('a', codex)]],
+    [firstObservation, 'reservation', request('a b')], [occupied('x'), 'reservation', request('x')]],
+  'usage below the pace baseline is unknown policy': [[emptyAt({ used: 50, patch: { used_percent: 10 } }), unknownPolicy, req]],
+  'every provider prices its runs from supervisor boundaries': [[firstObservation, admitted, request('a', codex)],
+    [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), unknownClock],
+    [observe(130, [running('a', 109, codex)], [[...sr, 'codex']]), observed(21)], [observe(131, [running('a', 109, codex)], [sr]), noClock]],
   'concurrent runtime sums and compaction keeps counting': [reserve, [firstObservation, 'admit', nextRequest],
-    [emptyAt(100, { gross: 20 }), 'pacing', request('c')],
-    [observe(150, [...runA, running('b', 120)], [...history, start(120, 'b'), ['a', 'compacted', 125], ['a', 'session_started', 125, { source: 'compact' }]]),
+    [emptyAt({ pricing: { gross: 20 } }), 'pacing', request('c')],
+    [observe(150, [...runA, running('b', 120)], [...history, start(120, 'b'), ['a', 'compacted', 125], start(125, 'a', 'compact')]),
       { spent: 70 }]],
   'event gap and backward time hold work': [reserve,
-    ...[emptyAt(101, { gap: true }), emptyAt(101, { more: true }), observe(99), emptyAt(102, { current: false })].map(input => [input, noClock, nextRequest])],
+    ...['gap', 'more'].map(flag => [emptyAt({ page: { [flag]: true } }, 101), noClock, nextRequest]),
+    [observe(99), noClock, nextRequest], [emptyAt({ snapshot: { current: false } }, 102), noClock, nextRequest]],
   'twice-size stop persists after restart and retains reservation until confirmed': [reserve,
     [activeAt(210), { atSize: true, reason: 'reservation' }, nextRequest],
     [activeAt(310), { stop: twiceSize }],
@@ -169,31 +185,72 @@ const traces = {
     [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), quiet]],
   'idle starts the stall clock': [reserve, [idle(140, 0, {}, 'idle'), stall]],
   'one incident per stall': [reserve, [idle(139), quiet], ...[140, 141].map(now => [idle(now), stall])],
-  'GAP1, N2, N3: uncovered intervals and dropped run events after a live grant hold the clock': [reserve,
+  'GAP1, N2, N3: uncovered intervals and drops hold grants': [reserve,
     [gapAt(uncovered), noClock], [gapAt({ ...uncovered, covered_by: 'peer' }), 'observed'], [gapAt({ ...uncovered, to: 100 }), 'observed'],
     [cutAt({ open_gaps: [{ account_id: null }] }), noClock], [cutAt({ open_gaps: [{ account_id: alternate, session_id: 'a' }] }), 'observed'],
-    [cutAt({ open_gaps: undefined }), noClock], [cutAt({ dropped: 1 }), noClock]],
-  'H1: a retained history holds the clock while it keeps every live grant mark': [
-    [observe(100, [], [['z', 'idle', 90]], { first: 5 }), { reason: 'admit', underuse: true }, req],
-    [observe(130, runA, [['z', 'idle', 90], start(110)], { first: 5 }), 'observed'],
-    [observe(131, runA, [start(110)], { first: 6 }), noClock], ['dropped'],
-    [observe(132, stopped, [start(110), stop(120)], { first: 6 }), 'observed']],
-  'each fail-closed clock guard holds the clock': [reserve,
-    ...[i => { i.state.result.snapshot.fresh = false; }, i => { i.events.result.events = null; }, i => { i.events.result.cursor = 2; },
-      i => { i.state.result.sessions = null; }].map(change => [edit(activeAt(130), change), noClock]),
-    [edit(observe(130, runA, [...history, ['a', 'turn_started', 115]]), i => { i.events.result.events[1].seq = 3; i.events.result.cursor = 3; }), noClock],
-    [observe(130, runA, [...history, ['a', 'turn_started', 115, {}, 'codex']]), noClock],
-    [observe(130, [running('a', 125)], [...closed, ['a', 'session_started', 125, { source: 'other' }]]), noClock],
-    [observe(130, stopped, [...history, ['a', 'session_ended', 125, { reason: 'other' }]]), noClock]],
+    ...refusesClock(cutAt({ open_gaps: undefined }), cutAt({ dropped: 1 }))],
+  'H2 requires every live grant mark in the retained prefix': [
+    [observe(100, [], [prefixEvent], prefix), admitted, req],
+    ...[null, { run_at: 1, through_seq: 4 }, 4, {}, { through_seq: 3 }, { through_seq: 5 }, { through_seq: '4' }].map((dropped, i) => [retained(dropped), i < 2 ? 'observed' : noClock]),
+    [activeAt(131, { ...lostMark, cut: { dropped: { through_seq: 5 } } }), noClock],
+    [activeAt(131, lostMark), noClock], ['dropped'],
+    [observe(132, stopped, closed, lostMark), 'observed']],
+  'each fail-closed clock guard holds the clock': [reserve, ...refusesClock(
+    activeAt(130, { snapshot: { fresh: false } }), activeAt(130, { page: { events: null } }), activeAt(130, { page: { cursor: 2 } }),
+    poll(null, a1),
+    edit(observe(130, runA, [a1, ['a', 'turn_started', 115]], { page: { cursor: 3 } }), i => { i.events.result.events[1].seq = 3; }),
+    poll(runA, a1, ['a', 'turn_started', 115, {}, 'codex']),
+    poll([running('a', 125)], ...closed, start(125, 'a', 'other')))],
   'N1, LIVE-RS: SR-1 runs price starts in any order': [reserve,
-    [observe(130, [running('a', 109)], [...history, sr]), 'observed'],
-    [observe(130, stopped, [sr, ...history, ['a', 'run_ended', 125]]), { reason: 'observed', spent: 15 }], [observe(130, runA, [...history, sr, sr]), noClock], [observe(130, [running('a')], [sr]), noClock]],
+    [poll([running('a', 109)], a1, sr), 'observed'],
+    [poll(stopped, sr, a1, ['a', 'run_ended', 125]), observed(15)], [poll(runA, a1, sr, sr), noClock], [poll([running('a')], sr), noClock]],
+  'snapshot freshness and time types are strict': [{ fresh: 'true' }, { current: 'true' }, { observed_at: '130' }]
+    .map(snapshot => [emptyAt({ snapshot }, 130), unknownClock]),
+  'history and sessions need arrays': refusesClock(emptyAt({ page: { events: {} } }, 130), observe(130, {})),
+  'the cursor equals the numeric tail': [0, '1'].map(cursor => [activeAt(130, { page: { cursor } }), unknownClock]),
+  'retained sequence numbers reject duplicates and strings': [1, '2'].map(seq => [edit(
+    poll(runA, a1, ['a', 'idle', 115], ['a', 'idle', 120]), i => { i.events.result.events[1].seq = seq; }), unknownClock]),
+  'a tracked event identifies its provider': [reserve, ...[undefined, 'other'].map(provider =>
+    [edit(activeAt(130), i => { i.events.result.events[0].provider = provider; }), unknownClock])],
+  'a start needs a source': [reserve, ...refusesClock(startWith({}), poll(runA, a1, ['a', 'session_started', 120]))],
+  'resume opens a run': [reserve, [startWith({ source: 'resume' }), observed(10)]],
+  'an end needs a reason': [reserve, ...refusesClock(endWith(), endWith(undefined, runA))],
+  'any stated reason closes a run': [reserve, ...['logout', 'other'].map(reason => [endWith(reason), observed(10)])],
+  'a blank end reason leaves the clock unknown': [reserve, [endWith(' \t'), unknownClock], [endWith('other'), observed(10)]],
+  'clear keeps the run open': [reserve, [endWith('clear', runA), observed(20)]],
+  'current observations price and future observations refuse': [reserve, [delayed(130), { spent: 10 }], [delayed(161), noClock]],
+  'SR-1 and hook boundaries price one run and require its cut': [
+    [emptyAt({ patch: { cycle_started_at: 0 } }, 0), 'admit', req],
+    ...[109, undefined].map(start_latest => [poll(runA, a1, ['a', 'run_started', 109, { start: 111, start_latest }]), noClock]),
+    [poll([running('a', 0)], start(0)), observed(130)], [poll(runA, a1, sr), observed(20)],
+    ...[105, 115].map(at => [poll([running('a', at)], start(at), sr), observed(21)]),
+    [poll([running('a', 5)], start(0), start(5)), noClock], [poll(stopped, ...closed, ['a', 'run_ended', 125]), observed(10)],
+    [poll(stopped, sr, ['a', 'run_ended', 120], stop(121)), observed(11)],
+    ...refusesClock(emptyAt(lostMark, 130), emptyAt({ cut: { dropped: undefined } }, 130), observe(130, [], [prefixEvent], prefix)),
+    [emptyAt({ cut: { open_gaps: [{ session_id: 'b' }] } }, 130), observed(0)]],
 };
+const balanced = { reason: 'admit', underuse: false }, paced = { reason: 'pacing', underuse: false };
+const weeklyEdges = [7500, 9000, 100, 0, 0];
+// The exporter folds prior and hysteresis into the bounds and signed errors.
+for (const [band, edges, rows, pricing] of [
+  ['ordinary', weeklyEdges, [[89.002], [89.00499], [89.005], [89.00501, paced], [73.99499, admitted], [73.995], [73.99501]]],
+  ['prior over', [7500, 8500, 100, 2, 2], [[82.00499], [82.005, paced], [82.00501, paced]]],
+  ['prior under', [8000, 9500, 100, -2, -2], [[80.99499, admitted], [80.995], [80.99501]]],
+  ['misordered errors', [7500, 9000, 100, -15, 15], [[77, paced]]],
+  ['quota, baseline, gross and horizon', [7500, 9000, 50, 0, 0], [[48.5], [48.625, paced]], { baseline: 10, gross: 4, until: 125 }],
+]) for (const [used, expected = balanced] of rows)
+  traces['A3 ' + band + ' ' + used] = [[emptyAt({ used, pricing: { baseline: 0, until: 110, edges, ...pricing } }), expected, req]];
+
+async function checkClock(f, ...args) {
+  const before = f.bytes, result = await f.check(...args);
+  if (result.spent === null) equal(f.bytes, before);
+  return result;
+}
 for (const [name, trace] of entries(traces)) cases[name] = async ({ f, candidates }) => {
   await f.write(1, approval);
   for (const [input, expected, request = null] of trace) {
     if (typeof input === 'string') { await f.write(f.rev, { ...shadowTask, state: input }); continue; }
-    const actual = { ...await f.check(input, request), incidents: candidates().map(row => [row.reason, row.at]) };
+    const actual = { ...await checkClock(f, input, request), incidents: candidates().map(row => [row.reason, row.at]) };
     for (const [key, value] of entries(typeof expected === 'string' ? { reason: expected } : expected)) deepEqual(actual[key], value, key);
   }
 };
@@ -337,7 +394,7 @@ function fixture(initial = [task]) {
     turn: 'turn', grant: action, ...patch }).act(patch?.task ?? taskId, action, input);
   const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: agent, protocol: 'v1',
     enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(taskId, reply, body);
-  const check = (input, request, patch = {}) => bind({ observation: sha(request ?? null), ...patch }, {
+  const check = (input, request = null, patch = {}) => bind({ observation: sha(request ?? null), ...patch }, {
     ...reopen({ cut: archive(input.policy).cut }, ownerKey({ ...lead, ...patch })), observe: () => input,
   }).check(patch.task ?? taskId, request);
   return { host, archive, enroll, offline, reopen, read, get book() { return read(); }, get row() { return read().rows[0]; },
@@ -423,7 +480,7 @@ test('caller, grant and scoped native receipt precede lookup and cached results'
     [question, { role: 'reviewer' }]]) await rejects(write(f.rev, row, patch), /bound signer/);
   await denied(f.act({ kind: 'retire' }, 'retire', worker));
   await check(firstObservation, null, { ...b, role: 'scheduler' });
-  equal((await check(firstObservation, null)).reason, 'unknown-size');
+  equal((await check(firstObservation)).reason, 'unknown-size');
   const observing = observe => bind({ observation: sha(null) }, { ...host, observe });
   const observer = observing(() => (observer.revoke(), firstObservation));
   await denied(observer.check(taskId, null));
@@ -666,10 +723,10 @@ test('judge captures a synchronous receipt before provider microtask reuse', asy
   deepEqual([revision, row.hold, f.bytes, value.complete, lookup.mock.callCount(), submitOnce.mock.callCount(),
     cut.mock.calls.map(call => call.arguments[1])], [4, 'HOLD', bytes, false, 1, 0, [...order, ...order]]);
 });
-const world = (journal, now, until = now) => {
+function world(journal, now, until = now) {
   const seen = journal.filter(row => (row[5] ?? row[2]) <= until), open = new Map(seen.map(([id, kind, at]) => [id, kind === 'session_started' ? at : null]));
   return observe(now, [...open].map(([id, from]) => from === null ? stoppedSession(id) : running(id, from)), seen);
-};
+}
 const pair = async () => {
   const f = await enrolledFixture([shadowTask, otherTask]);
   await f.write(1, approval);
@@ -677,14 +734,12 @@ const pair = async () => {
   return f;
 };
 async function play(journal, steps, last, mask, { slots, books } = {}) {
-  const f = books ? await enrolledFixture(books, 1) : await pair();
+  const f = books ? await enrolledFixture(books) : await pair();
   let polls = 0, reason;
   const poll = async (now, sid, index, until) => {
-    const input = world(journal, now, until), saved = f.bytes;
+    const input = world(journal, now, until);
     if (slots) input.policy.slots = slots;
-    const result = await f.check(input, sid && request(sid), { task: [taskId, otherId][index] });
-    if (result.spent === null) equal(f.bytes, saved);
-    return result;
+    return checkClock(f, input, sid && request(sid), { task: [taskId, otherId][index] });
   };
   for (const step of steps) {
     const [now, sid, index = mask >> polls++ & 1, until] = [].concat(step);
@@ -701,8 +756,9 @@ async function play(journal, steps, last, mask, { slots, books } = {}) {
 }
 const admitA = [100, 'a', 0], stopA = stop(130), admitB = [120, 'b', 1];
 const late = [...closed, [...start(125), 'claude', 505], [...stop(128), 'claude', 505]];
-const book = (at, cursor, completed, [granted, after, remaining, extra], row = shadowTask, size = 100) => ({ ...row, declaration: { ...row.declaration, size },
+const book = (at, cursor, completed, [after, remaining = 100, extra, granted = 100], row = shadowTask, size = 100) => ({ ...row, declaration: { ...row.declaration, size },
   shadow: { at, cursor, completed, owned: { a: { account, at: granted, after, remaining, ...extra } } } });
+const seeded = (history, now, expected, ...books) => [history, [], now, expected, { books }];
 const clockRows = {
   'A-F1 restart spend is poll-invariant': [[...closed, start(130)], [admitA, 125, 135, 150], 150, [30, 0]],
   'C-F1 handoff keeps the former owner interval': [[a1, stop(200), start(220)], [admitA, 205, [210, 'a', 1], 225], 230, [90, 10]],
@@ -712,13 +768,13 @@ const clockRows = {
   'RV-1 clock behind the last accepted check refuses': [history, [admitA, [150, null, 0], [140, null, 0]], 150, [40, 0, noClock]],
   'a forward-stepped grant keeps every second and refuses its task after the clock steps back': [late, [[500, 'a', 0], [130, null, 0, 600]], 600, [3, 0, noClock]],
   'a forward-stepped grant refuses only its sid, never a fresh one': [late, [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], 600, [3, 0, 'reservation']],
-  'B-F1 a consistent replay is not charged twice': [[a1, stopA], [], 150, [20], { books: [book(135, 2, 20, [100, 0, 80, { released: true }])] }],
-  'C-F2 a partial legacy history refuses': [history, [], 150, [null], { books: [book(120, 5, 0, [100, 5, 100])] }],
-  'D-F1 a seeded completed total above the replayed closed spend refuses': [[a1, stopA], [], 150, [null], { books: [book(135, 2, 50, [100, 0, 50, { released: true }])] }],
-  'a lost total above the replayed spend refuses': [history, [], 150, [null], { books: [book(135, 1, 0, [100, 0, 0])] }],
-  'RV-2 a re-granted sid with open time above the lost interval refuses': [[start(10), stop(70), a1, stop(250)], [], 300, [null], { books: [book(200, 3, 60, [100, 2, 940], shadowTask, 1000)] }],
-  'a transfer splits one running incarnation at the grant': [history, [], 250, [90, 50], { books: [book(150, 1, 0, [100, 0, 90]), book(210, 1, 0, [200, 1, 100], otherTask)] }],
-  'an account without boundaries refuses even a closed run': [closed, [], 150, [null], { books: [book(135, 2, 0, [100, 0, 100, { account: codex }])] }],
+  'B-F1 a consistent replay is not charged twice': seeded([a1, stopA], 150, [20], book(135, 2, 20, [0, 80, { released: true }])),
+  'C-F2 a partial legacy history refuses': seeded(history, 150, [null], book(120, 5, 0, [5])),
+  'D-F1 a seeded completed total above the replayed closed spend refuses': seeded([a1, stopA], 150, [null], book(135, 2, 50, [0, 50, { released: true }])),
+  'a lost total above the replayed spend refuses': seeded(history, 150, [null], book(135, 1, 0, [0, 0])),
+  'RV-2 a re-granted sid with open time above the lost interval refuses': seeded([start(10), stop(70), a1, stop(250)], 300, [null], book(200, 3, 60, [2, 940], shadowTask, 1000)),
+  'a transfer splits one running incarnation at the grant': seeded(history, 250, [90, 50], book(150, 1, 0, [0, 90]), book(210, 1, 0, [1, 100, {}, 200], otherTask)),
+  'a closed run must match its grant provider': seeded(closed, 150, [null], book(135, 2, 0, [0, 100, { account: codex }])),
 };
 test('admission clock rows hold under every poll order', async () => {
   for (const [name, [journal, steps, last, expected, options]] of entries(clockRows)) {
@@ -726,12 +782,6 @@ test('admission clock rows hold under every poll order', async () => {
       deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, name + ' ' + mask);
     }
   }
-});
-test('a current snapshot counts to its observation and a later one refuses', async () => {
-  const { check } = await pair(), journal = [...closed, start(135)], stale = (observed, now) => ({ ...world(journal, observed), now });
-  await check(world(journal, 100), req);
-  const lagging = await check(stale(130, 160), null), late = await check(stale(161, 160), null);
-  deepEqual([lagging.spent, late.reason], [10, noClock]);
 });
 test('the roster must agree with the open run, and each sid keeps event order', async () => {
   const { check } = await pair();
@@ -742,27 +792,23 @@ test('the roster must agree with the open run, and each sid keeps event order', 
     [closed, { availability: 'running', active_since: 110 }, null],
     [closed, { availability: 'running', account_id: alternate }, null],
   ]) {
-    const input = world(journal, 125);
-    Object.assign(input.state.result.sessions[0], patch);
-    deepEqual((await check(input, null)).spent, expected);
+    const input = edit(world(journal, 125), i => Object.assign(i.state.result.sessions[0], patch));
+    deepEqual((await check(input)).spent, expected);
   }
-  const input = observe(125, [running('a', 110)], [a1, ['a', 'turn_started', 130]]);
-  deepEqual((await check(input, null)).spent, null);
+  const input = observe(125, runA, [a1, ['a', 'turn_started', 130]]);
+  deepEqual((await check(input)).spent, null);
 });
 test('H2: evidence is required only for a declared tree', async () => {
-  const { tree, ...declaration } = shadowTask.declaration, f = await enrolledFixture([{ ...shadowTask, declaration }], 1);
+  const { tree, ...declaration } = shadowTask.declaration, f = await enrolledFixture([{ ...shadowTask, declaration }]);
   await f.write(1, { ...approval, declaration });
-  equal((await f.check({ ...observe(100), source: { approval: approvalId } }, req)).reason, 'admit');
+  equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, 'admit');
 });
+const shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
 test('slots and sids are read from every registered owner book', async () => {
-  const f = await pair(), shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
+  const f = await pair();
   await f.enroll([{ ...shadowTask, shadow }], 1, peer);
-  const ask = async (id, slots) => {
-    const input = world([], 100);
-    if (slots) input.policy.slots = slots;
-    return (await f.check(input, request(id))).reason;
-  };
+  const ask = async (id, slots) => (await f.check(emptyAt({ slots }), request(id))).reason;
   deepEqual([await ask('z'), await ask('b', 1), await ask('b')], ['reservation', 'reservation', 'admit']);
 });
 test('an unimported peer, an unregistered book file or a corrupt peer book refuses the clock', async () => {
@@ -806,7 +852,7 @@ test('reviewer signs, reasoned extensions and unsigned imports pass, and bad boo
   equal(f.book.rows[2].approver, 'review');
   await f.write(4, f.row);
   for (const [policy, judge] of [[null], [{ ...firstObservation.policy, stallSeconds: -1 }], [, { model: [roster], policy: roster }]])
-    await rejects(f.bind({}, f.reopen(f.archive(policy, judge))).read(taskId), /invalid bootstrap policy/);
+    await rejects(f.bind({}, f.reopen(f.archive(policy, judge))).read(taskId), invalidPolicy);
   throws(() => f.bind({}, f.reopen({}, 'null')), /invalid owner registration/);
   rmSync(f.path);
   execFileSync('mkfifo', [f.path]);
@@ -846,55 +892,43 @@ test('protected acts bind result type, pending plans and replay', async () => {
 });
 test('admission reads windows, sids, clear restarts, repeated stalls, accounts and sizes', async () => {
   const f = await pair(), g = fixture(), other = { ...lead, project: 'other' };
-  equal((await f.check(firstObservation, request('a', 0))).reason, noClock);
-  for (const patch of [{ cycle: 1 }, { cycle: '' }, { used_percent: -1 }]) equal((await f.check(emptyAt(100, { patch }), req)).reason, 'unknown-window');
-  equal((await f.check(observe(100, [running('x', 90)]), req)).reason, 'admit');
-  equal((await f.check(observe(150, runA, [...history, ['a', 'session_started', 125, { source: 'clear' }]]), null)).spent, 40);
-  for (const patch of [null, {}]) await f.check(idle(160, 0, patch), null);
+  equal((await f.check(firstObservation, request('a', 0))).reason, unknownPolicy);
+  for (const patch of [{ cycle: 1 }, { cycle: '' }, { used_percent: -1 }]) equal((await f.check(emptyAt({ patch }), req)).reason, 'unknown-window');
+  equal((await f.check(occupied('x'), req)).reason, 'admit');
+  equal((await f.check(observe(150, runA, [...history, start(125, 'a', 'clear')]))).spent, 40);
+  for (const patch of [null, {}]) await f.check(idle(160, 0, patch));
   equal(f.book.rows.at(-1).reason, 'stall');
   await g.enroll([{ ...shadowTask, declaration: { ...shadowTask.declaration, size: '1' } }], 1, other);
   equal((await g.check(firstObservation, null, other)).reason, 'unknown-size');
 });
 test('terminal peer rows free their slot and stay terminal', async () => {
-  const shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
   for (const state of ['landed', 'closed']) {
     const f = await pair(), row = { ...shadowTask, state, shadow };
     await f.enroll([row], 1, peer);
     await f.write(1, row, peer);
     await rejects(f.write(2, { ...row, state: 'ready' }, peer), /requires an action receipt/);
-    equal((await f.check({ ...emptyAt(100), policy: { ...firstObservation.policy, slots: 1 } }, request('b'))).reason, 'admit');
-  }
-});
-test('SR-1 and hook events form one priced run, and the clock needs its cursor, drop count and grant marks', async () => {
-  const f = await pair(), poll = (roster, journal) => observe(130, roster, journal);
-  await f.check(emptyAt(0, { patch: { cycle_started_at: 0 } }), req);
-  for (const [input, expected] of [
-    ...[109, undefined].map(start_latest => [poll(runA, [a1, ['a', 'run_started', 109, { start: 111, start_latest }]]), noClock]),
-    [world([start(0)], 130), 130], [poll(runA, [a1, sr]), 20], ...[105, 115].map(at => [poll([running('a', at)], [start(at), sr]), 21]),
-    [poll([running('a', 5)], [start(0), start(5)]), noClock], [poll(stopped, [...closed, ['a', 'run_ended', 125]]), 10],
-    [poll(stopped, [sr, ['a', 'run_ended', 120], stop(121)]), 11], [emptyAt(130, { first: 6 }), noClock],
-    [emptyAt(130, { cut: { dropped: undefined } }), noClock], [observe(130, [], [['z', 'idle', 90]], { first: 5 }), noClock], [emptyAt(130, { cut: { open_gaps: [{ session_id: 'b' }] } }), 0],
-  ]) {
-    const { reason, spent } = await f.check(input, null);
-    equal(expected === noClock ? reason : spent, expected);
+    equal((await f.check(emptyAt({ slots: 1 }), nextRequest)).reason, 'admit');
   }
 });
 test('a terminal grant keeps its slot only while its own sid runs', async () => {
-  const f = await pair(), shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
+  const f = await pair();
   await f.enroll([{ ...shadowTask, state: 'landed', shadow }], 1, peer);
-  const own = observe(100, [running('z', 95)], [start(95, 'z')]);
-  own.policy.slots = 1;
+  const own = observe(100, [running('z', 95)], [start(95, 'z')], { slots: 1 });
   const other = observe(100, [running('x', 95)], [], { cut: { open_gaps: [{ session_id: 'z' }] } });
   for (const [input, expected] of [[own, 'reservation'], [other, 'admit']]) equal((await f.check(input, nextRequest)).reason, expected);
 });
 test('admission binds a declared null tree, pricing time, used share, horizon and the pace schema', async () => {
   const declaration = { ...shadowTask.declaration, tree: null }, f = await enrolledFixture([{ ...shadowTask, declaration }]), g = await pair();
   await f.write(1, { ...approval, declaration });
-  for (const change of [{ gross: -1 }, { gross: null }, { edges: [1] }, { edges: [1, null] }])
-    await rejects(g.check(edit(emptyAt(100), i => Object.assign(i.policy.accounts[account].windows.seven_day, change)), null), /invalid bootstrap policy/);
+  for (const pricing of [{ gross: -1 }, { gross: null }, ...[[1], [1, null], weeklyEdges.slice(1),
+    weeklyEdges.with(0, 9001), weeklyEdges.with(0, 7500.5), weeklyEdges.with(2, 0), weeklyEdges.with(3, null),
+    weeklyEdges.with(4, '0'), [...weeklyEdges, 0]].map(edges => ({ edges }))])
+    await rejects(g.check(emptyAt({ pricing })), invalidPolicy);
+  equal((await g.check(emptyAt({ pricing: { edges: weeklyEdges } }), request('weekly'))).reason, 'admit');
   equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, 'evidence');
   for (const [input, expected, id] of [[{ ...firstObservation, pricedAt: 101 }, unknownPolicy], [{ ...firstObservation, pricedAt: 99 }, 'admit', 'd'],
-    [emptyAt(100, { used: 10, gross: 20 }), 'pacing'], [emptyAt(950, { gross: 18 }), 'admit'], ...[1000, 1001].map(now => [emptyAt(now), unknownPolicy, 'c'])])
+    [emptyAt({ used: 10, pricing: { gross: 20 } }), 'pacing'], [emptyAt({ pricing: { gross: 18 } }, 950), 'admit'],
+    ...[1000, 1001].map(now => [emptyAt(undefined, now), unknownPolicy, 'c'])])
     equal((await g.check(input, request(id))).reason, expected);
 });
 test('a reviewer signature promotes a ready task to reviewed', async () => {
@@ -915,34 +949,11 @@ test('a replayed landing receipt lands only once the target holds it', async () 
     equal(f.row.state, state);
   }
 });
-function pinClock(rows, grant) {
-  for (const [name, inputs, spent = null] of rows) test(name, async () => {
-    const f = await pair();
-    if (grant) equal((await f.check(firstObservation, grant)).reason, 'admit');
-    for (const input of inputs) {
-      const before = f.bytes, result = await f.check(input, null);
-      deepEqual([result.reason, result.spent], [spent === null ? noClock : 'observed', spent]);
-      if (spent === null) equal(f.bytes, before);
-    }
-  });
-}
-pinClock([
-  ['snapshot fresh must be boolean true', [edit(observe(130), i => { i.state.result.snapshot.fresh = 'true'; })]],
-  ['snapshot current must be boolean true', [emptyAt(130, { current: 'true' })]],
-  ['observation time must be finite', [edit(observe(130), i => { i.state.result.snapshot.observed_at = '130'; })]],
-  ['history needs an array', [edit(observe(130), i => { i.events.result.events = {}; })]],
-  ['sessions need an array', [observe(130, {})]],
-  ['the cursor equals the numeric tail', [0, '1'].map(cursor => edit(activeAt(130), i => { i.events.result.cursor = cursor; }))],
-  ['retained sequence numbers reject duplicates and strings', [1, '2'].map(seq => edit(
-    observe(130, runA, [a1, ['a', 'idle', 115], ['a', 'idle', 120]]), i => { i.events.result.events[1].seq = seq; }))],
-]);
-const startWith = detail => observe(130, [running('a', 120)], [['a', 'session_started', 120, detail]]);
-const endWith = (detail, roster = stopped) => observe(130, roster, [a1, ['a', 'session_ended', 120, detail]]);
-pinClock([
-  ['a tracked event identifies its provider', [undefined, 'other'].map(p => edit(activeAt(130), i => { i.events.result.events[0].provider = p; }))],
-  ['a start needs a source', [startWith({}), observe(130, runA, [a1, ['a', 'session_started', 120]])]],
-  ['resume opens a run', [startWith({ source: 'resume' })], 10],
-  ['an end needs a reason', [endWith({}), endWith({}, runA)]],
-  ['logout closes a run', [endWith({ reason: 'logout' })], 10],
-  ['clear keeps the run open', [endWith({ reason: 'clear' }, runA)], 20],
-], req);
+test('a missing event provider cannot match an account prefix', async () => {
+  const target = 'undefined:work', f = await enrolledFixture([book(100, 0, 0, [0, 100, { account: target }])]);
+  const input = poll([running('a', 110, target)], a1), [event] = input.events.result.events;
+  delete event.provider;
+  equal((await checkClock(f, input)).reason, noClock);
+  event.provider = 'undefined';
+  equal((await checkClock(f, input)).spent, 20);
+});

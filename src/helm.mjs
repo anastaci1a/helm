@@ -34,7 +34,6 @@ const requireThat = (allowed, message = 'scope unavailable') => { if (!allowed) 
 const states = 'declared running ready reviewed landed closed paused dropped'.split(' ');
 const ordered = (...values) => values.every((value, i) => Number.isFinite(value) && (i === 0 || values[i - 1] <= value));
 const positive = value => Number.isFinite(value) && value > 0;
-const hasBoundaries = account => typeof account === 'string' && account.startsWith('claude:');
 const exhausted = window => window?.used_percent === 100;
 const may = (task, states) => !task.hold && states.includes(task.state);
 const owns = (id, owner, record) => record?.task === id && record.owner === owner;
@@ -59,12 +58,12 @@ function meter({ usage, now }, account, name) {
 const openRun = list => list.at(-1)?.end === undefined ? list.at(-1) : undefined;
 const mark = (history, n, event = history[n - history[0]?.seq]) => event && [event.seq, event.session_id, event.at];
 const terminal = row => ['landed', 'closed', 'dropped'].includes(row.state);
-function incarnations(history, sids, observed) {
-  const runs = new Map([...sids].map(id => [id, []])), last = new Map();
+function incarnations(history, latest, observed) {
+  const runs = new Map([...latest.keys()].map(id => [id, []])), last = new Map();
   for (const { session_id: id, provider, kind, at, seq, detail, source } of history) {
     const list = runs.get(id), open = list && openRun(list), window = [detail?.start, detail?.start_latest];
     if (!list) continue;
-    if (provider !== 'claude') return;
+    if (typeof provider !== 'string' || !String(latest.get(id).account).startsWith(provider + ':')) return;
     if (source === 'supervisor') {
       if (kind === 'run_started' && (open?.window || !ordered(...window))) return;
       if (kind === 'run_started') open ? open.window = window : list.push({ window, seq });
@@ -79,7 +78,7 @@ function incarnations(history, sids, observed) {
       if (!['startup', 'resume'].includes(detail?.source) || open?.hook !== undefined) return;
       if (open) open.hook = at; else list.push({ hook: at, seq });
     } else if (kind === 'session_ended' && detail?.reason !== 'clear') {
-      if (!['prompt_input_exit', 'logout'].includes(detail?.reason) || !(open ?? list.at(-1)?.window)) return;
+      if (!text(detail?.reason) || !detail.reason.trim() || !(open ?? list.at(-1)?.window)) return;
       if (open) open.end = at;
     }
   }
@@ -106,21 +105,21 @@ function spend(grants, runs, t, closed) {
 // dropped run event and no uncovered run interval after a grant. A run is identified by sid, hook start or SR-1 start window and account.
 function clock(books, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
-  const { cursor, events: history } = events?.result ?? {};
-  const observed = snapshot?.observed_at;
+  const { cursor, events: history, cut } = events?.result ?? {};
+  const observed = snapshot?.observed_at, dropped = cut?.dropped, first = history?.[0]?.seq ?? 1;
   if (snapshot?.fresh !== true || snapshot.current !== true || !ordered(observed, now) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
-      !Array.isArray(history) || (history.at(-1)?.seq ?? 0) !== cursor || !Array.isArray(sessions) || events.result.cut?.dropped !== null ||
-      history.some((event, index) => event.seq !== index + history[0].seq)) return;
+      !Array.isArray(history) || (history.at(-1)?.seq ?? 0) !== cursor || !Array.isArray(sessions) || (dropped !== null && dropped?.through_seq !== first - 1) ||
+      history.some((event, index) => event.seq !== index + first)) return;
   const grants = books.flat().flatMap(row => (row.shadow?.grants ?? Object.entries(row.shadow?.owned ?? {}).map(([id, claim]) =>
     ({ id, account: claim.account, at: claim.at, cut: { cursor: claim.after, event: mark(history, claim.after) } }))).map(grant => ({ ...grant, row }))
     .filter(({ id, row }) => !terminal(row) || sessions.some(session => session.id === id && session.availability !== 'stopped')));
-  const gaps = events.result.cut?.open_gaps;
+  const gaps = cut?.open_gaps;
   if (!Array.isArray(gaps) || [...gaps, ...history.filter(event => event.kind === 'run_gap').map(event => event.detail)].some(gap => gap?.covered_by == null &&
       grants.some(grant => (gap?.account_id ?? grant.account) === grant.account && (gap?.session_id ?? grant.id) === grant.id &&
         !ordered(gap?.to, grant.at)))) return;
-  const runs = incarnations(history, new Set(grants.map(grant => grant.id)), observed);
   const latest = new Map(grants.sort(byCut).map(grant => [grant.id, grant]));
-  if (!runs || !grants.every(({ account, cut }) => hasBoundaries(account) && ordered((history[0]?.seq ?? 1) - 1, cut?.cursor, cursor) && same(cut.event, mark(history, cut.cursor))) ||
+  const runs = incarnations(history, latest, observed);
+  if (!runs || !grants.every(({ cut }) => ordered(first - 1, cut?.cursor, cursor) && same(cut.event, mark(history, cut.cursor))) ||
       ![...runs].every(([id, list]) => {
         const open = openRun(list), session = sessions.find(row => row.id === id);
         return open ? session?.availability === 'running' && session.account_id === latest.get(id).account &&
@@ -169,9 +168,20 @@ function admission(task, rows, { now, pricedAt = now, request: { id, account, sc
     if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent)) return 'unknown-policy';
     const horizon = pace.until - now;
     if (horizon <= 0) return 'unknown-policy';
+    const [low, high, quota, lowerError, upperError] = pace.edges;
+    if (quota !== undefined) {
+      const projected = (window.used_percent - pace.baseline) + pace.gross + rate * (Math.min(horizon, remaining) / 3600);
+      const bp = error => {
+        const value = (projected + error) / quota * 10000;
+        return Math.sign(value) * Math.round(Math.abs(value));
+      };
+      if (bp(upperError) > high) return 'pacing';
+      underuse ||= bp(lowerError) < low;
+      continue;
+    }
     const cost = window.used_percent + pace.gross + Math.min(horizon, remaining) * rate / 3600;
-    if (cost > pace.edges[1]) return 'pacing';
-    underuse ||= cost < pace.edges[0];
+    if (cost > high) return 'pacing';
+    underuse ||= cost < low;
   }
   return underuse ? 'underuse' : 'admit';
 }
@@ -182,7 +192,7 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
   const { size, accounts } = task.declaration;
   if (!positive(size)) return { reason: 'unknown-size' };
   const model = peers && clock([records, ...peers], task, previous, input);
-  if (!model || (request && !hasBoundaries(request.account)))
+  if (!model)
     return { reason: 'unknown-clock', spent: null, stop: previous.stop ?? null, grants: previous.grants ?? [] };
   const { grants, runs, latest } = model, { sessions } = input.state.result, history = input.events.result.events;
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
@@ -331,7 +341,7 @@ function replace(path, value, cut) {
 }
 const fields = (value, schema) => plain(value) && Object.keys(value).every(key => Object.hasOwn(schema, key)) && valid(schema, value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite), until: integer, cycle: text };
+const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
 const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => ['five_hour', 'seven_day'].includes(name) && fields(row, pace)) };
 const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
   accounts: value => plain(value) && Object.entries(value).every(([id, row]) => /^[\w-]+:[\w-]+$/.test(id) && fields(row, accountPolicy)) };
