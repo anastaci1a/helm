@@ -1058,6 +1058,13 @@ for (const [name, prove] of entries(cases)) checkTest(name, async t => {
   await prove({ f, act: f.act, candidates: () => f.book.rows.filter(row => row.kind === 'incident'), intent, native, t });
 });
 
+async function queuedWrite(host, run) {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  host.beforeWrite = () => { entered.resolve(); return release.promise; };
+  const call = run();
+  await Promise.race([entered.promise, call]);
+  return () => { release.resolve(); return call; };
+}
 function checkedStop(f, row, reply = 'reply', judge, turn = 'first') {
   const { cut, manifest, file } = f.archive(undefined, judge), body = 'HOLD until review.';
   const evidence = { project: lead.project, lead: lead.lead, task: taskId, reply, issuer: agent, config: cut, ...manifest.judge, turn, digest: sha(body),
@@ -1107,7 +1114,19 @@ checkTest('shadow Stop commits checked capture and intent once', async t => {
   f.host.checkedReply = actor => ({ ...evidence, turn: actor.turn, digest: actor.reply[1] });
   await rejects(stop(body, { cut: undefined }), /unbound bootstrap/);
   await rejects(stop(body, { protocol: 'other' }), unbound);
-  deepEqual(await stop(), resultHold);
+  const identical = await queuedWrite(f.host, stop), rebound = await queuedWrite(f.host, () => stop(body, { grant: 'other' }));
+  delete f.host.beforeWrite;
+  let reads = 0, pair;
+  const drifting = { ...f.host, checkedReply: () => reads++ ? { ...evidence, receipts: [...evidence.receipts].reverse() } : evidence };
+  await withDiskLock(f, async () => {
+    pair = Promise.all([stop(), stop()]);
+    await Promise.race([pair, rejects(stop(body, {}, drifting), /Stop binding changed/)]);
+    equal(f.bytes, old);
+  });
+  const results = await pair;
+  deepEqual(results.sort((a, b) => Number(!a.correction) - Number(!b.correction)), [resultHold, cached]);
+  deepEqual(await identical(), cached);
+  await denied(rebound());
   const next = f.bytes, { revision: capturedRevision, rows: [held, capture] } = f.book;
   const key = turn => [...ownerPair(lead), taskId, 'judge', turn, reply];
   const intent = { key: key(evidence.turn), grant: evidence.turn, digest: sha(body), proof: structuredClone(evidence), reply: body, result: resultHold };
@@ -1347,13 +1366,7 @@ checkTest('current cap', async () => {
 checkTest('last slot and retry', async t => {
   const f = await pair(shadowTask), input = emptyAt({ slots: 1 }), other = request('c', codex);
   f.setHead(input.policy);
-  const queue = async (...args) => {
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    f.host.beforeWrite = () => { entered.resolve(); return release.promise; };
-    const call = f.prepare(input, ...args)();
-    await Promise.race([entered.promise, call]);
-    return () => { release.resolve(); return call; };
-  };
+  const queue = (...args) => queuedWrite(f.host, () => f.prepare(input, ...args)());
   const old = f.bytes, otherRun = await queue(other, peer), original = await queue(req);
   delete f.host.beforeWrite;
   const winner = await f.prepare(input, req)(), retry = await original(), refused = await otherRun();
