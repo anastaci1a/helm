@@ -5,9 +5,10 @@ import fs, { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay, setImmediate as drain } from 'node:timers/promises';
-import { after, test as nodeTest } from 'node:test';
+import { after, mock, test as nodeTest } from 'node:test';
 import { helm, landingEvidence } from '../src/helm.mjs';
 const test = (name, run) => nodeTest(name, { timeout: 120_000 }, run);
+const checkTest = (name, run) => test(name, t => { mockClock(t); return run(t); });
 const { entries, fromEntries, keys } = Object, { parse, stringify } = JSON;
 const resultHold = { resolved: [], hold: 'HOLD', correction: 'Record a disposition for captured candidates.' };
 const taskId = 'task:1', questionId = 'question:1', agent = 'agent';
@@ -19,7 +20,7 @@ const denied = run => rejects(run, /scope unavailable/);
 const hash = bytes => createHash('sha256').update(bytes).digest('hex'), sha = value => hash(stringify(value));
 const invalidPolicy = /invalid bootstrap policy/;
 const cases = {
-  'record revision, frozen declaration and question expiry': async ({ f }) => {
+  'record revision, frozen declaration and question expiry': async ({ f, t }) => {
     const { write, bind, host } = f;
     await rejects(write(0, { ...task, hold: 'stale' }), /revision conflict/);
     await rejects(write(1, { ...task, declaration: { scope: 'changed' } }), /invalid task declaration/);
@@ -37,6 +38,7 @@ const cases = {
       [questionId, 1, 1800000]]) await denied(bind({ action, now: at }).expire(questionId, now));
     for (const [now, revision] of [[1799999, undefined], [1800000, 3]]) equal(await bind({ action: questionId, now }).expire(questionId, now), revision);
     deepEqual(f.book.rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
+    mockClock(t);
     const overQuota = emptyAt().policy.accounts;
     overQuota[account].windows.seven_day.quota = 101;
     for (const patch of [{ slots: 0 }, { stallSeconds: 0.5 }, { accounts: overQuota }]) await rejects(f.check({ ...firstObservation, policy: { ...firstObservation.policy, ...patch } }, null), invalidPolicy);
@@ -109,8 +111,8 @@ const stop = (at, id = 'a', detail = { reason: 'prompt_input_exit' }) => [id, 's
 const a1 = start(110), history = [a1], closed = [a1, stop(120)], runA = [running('a', 110)];
 const request = (id = 'a', target = account) => ({ id, account: target, ...proof });
 const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, pricing, slots = 4, first = 1, cut, snapshot, page } = {}) => {
-  const seven_day = patch && { fresh: true, current: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 1000, used_percent: used, ...patch };
-  const pace = { windows: { seven_day: { baseline: used, gross: 0, edges: [used + 18.75, used + 25], until: 1000, cycle: 'week', ...pricing } } };
+  const seven_day = patch && { fresh: true, current: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 10000, used_percent: used, ...patch };
+  const pace = { windows: { seven_day: { baseline: used, gross: 0, edges: [used + 18.75, used + 25], until: 10000, cycle: 'week', ...pricing } } };
   const events = journal.map(([session_id, kind, at, detail = {}, provider = 'claude'], index) =>
     ({ seq: index + first, session_id, provider, source: provider === 'claude' && !kind.startsWith('run_') ? 'hook' : 'supervisor', kind, at, detail }));
   return {
@@ -122,13 +124,14 @@ const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, prici
 };
 const idle = (now, used, patch, first = 'turn_completed') => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', first, 120], ['a', 'idle', 125]], { used, patch });
 const emptyAt = (options, now = 100) => observe(now, [], [], options);
+const reserved = 'reservation', replayed = 'existing-grant';
 const req = request(), nextRequest = request('b'), noClock = 'unknown-clock', sr = ['a', 'run_started', 109, { start: 109, start_latest: 111 }];
 const uncovered = { session_id: 'a', to: 119 }, edit = (input, change) => (change(input), input);
 const activeAt = (now, options) => observe(now, runA, history, options);
 const poll = (sessions, ...journal) => observe(130, sessions, journal);
 const gapAt = gap => poll(runA, a1, ['a', 'run_gap', 120, gap]), cutAt = cut => activeAt(131, { cut });
 const endedAt = (now, end) => observe(now, stopped, [...history, stop(end)]);
-const occupied = id => observe(100, [running(id, 90)]);
+const visitor = observe(100, [{ ...running('x', 90), visitor: true }]);
 const firstObservation = emptyAt();
 const admitted = { reason: 'admit', underuse: true };
 const reserve = [firstObservation, admitted, req];
@@ -149,20 +152,21 @@ const endWith = (reason, roster = stopped) => poll(roster, a1, stop(120, req.id,
 const delayed = at => ({ ...world([...closed, start(135)], at), now: 160 });
 
 const traces = {
-  'fresh window admits and underuse advises': [reserve],
+  'stale roster recovers': [[{ ...firstObservation, revision: 'stale' }, unknownPolicy, req], reserve],
   'non-current, null, future and inconsistent windows refuse': [null, { observed_at: 201 }, { cycle_started_at: 201 }, { cycle: null },
-    { fresh: false }, { current: undefined }, { used_percent: 101 }, { cycle_started_at: null }, { resets_at: '1000' }]
+    { fresh: false }, { current: undefined }, { used_percent: 101 }, { used_percent: -1 }, { cycle: 1 }, { cycle: '' },
+    { cycle_started_at: null }, { resets_at: '1000' }]
     .map(patch => [emptyAt({ patch }, 200), 'unknown-window', req]),
   'a rebuilt log past a grant cut refuses': [[endedAt(115, 114), 'admit', nextRequest],
-    [endedAt(120, 113), noClock],
-      [endedAt(121, 114), 'observed']],
+    [endedAt(120, 113), noClock], [endedAt(121, 114), 'observed']],
   'an exhausted weekly window refuses': [[emptyAt({ used: 100 }), 'exhausted', req]],
   'evidence, scope and sid refuse': [evidence({ target: 'other' }, { base: otherTree }),
     evidence({}, { verdict: 'fail' }), ...['base', 'candidate'].map(key => evidence({}, { [key]: otherTree })),
     ...[[], 'unit'].map(passed => evidence({ gate: { ...source.gate, passed } })),
     [firstObservation, 'scope', { ...req, scope: 'other' }],
-    [firstObservation, 'reservation', request('a b')], [occupied('x'), 'reservation', request('x')]],
-  'usage below the pace baseline is unknown policy': [[emptyAt({ used: 50, patch: { used_percent: 10 } }), unknownPolicy, req]],
+    ...['a b', ['a'], 1].map(id => [firstObservation, 'reservation', request(id)]), [visitor, reserved, request('x')], [visitor, 'admit', req]],
+  'invalid account and usage below the pace baseline are unknown policy': [[firstObservation, unknownPolicy, request('a', 0)],
+    [emptyAt({ used: 50, patch: { used_percent: 10 } }), unknownPolicy, req]],
   'every provider prices its runs from supervisor boundaries': [[firstObservation, admitted, request('a', codex)],
     [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), unknownClock],
     [observe(130, [running('a', 109, codex)], [[...sr, 'codex']]), observed(21)], [observe(131, [running('a', 109, codex)], [sr]), noClock]],
@@ -180,7 +184,7 @@ const traces = {
     [endedAt(312, 310), { stop: twiceSize, spent: 200 }]],
   'paused and quota-wait do not stall': [reserve,
     ['paused'], [idle(140), quiet],
-    ['running'], [idle(140, 0, null), quiet], [idle(141, 100), { ...quiet, stop: 'exhausted' }], [activeAt(142), { reason: 'stop-pending', stop: 'exhausted' }, req]],
+    ['running'], [idle(140, 0, null), quiet], [idle(141, 100), { ...quiet, stop: 'exhausted' }], [activeAt(142), { reason: 'stop-pending', stop: 'exhausted' }, nextRequest]],
   'active turn is not a stall': [reserve,
     [observe(140, runA, [...history, ['a', 'turn_completed', 115], ['a', 'turn_started', 116]]), quiet]],
   'idle starts the stall clock': [reserve, [idle(140, 0, {}, 'idle'), stall]],
@@ -194,7 +198,7 @@ const traces = {
     ...[null, { run_at: 1, through_seq: 4 }, 4, {}, { through_seq: 3 }, { through_seq: 5 }, { through_seq: '4' }].map((dropped, i) => [retained({ dropped }), i < 2 ? 'observed' : noClock]),
     [activeAt(131, { ...lostMark, cut: { dropped: { through_seq: 5 } } }), noClock],
     [activeAt(131, lostMark), noClock], ['dropped'],
-    [observe(132, stopped, closed, lostMark), 'observed']],
+    [observe(132, stopped, closed, lostMark), noClock]],
   'each fail-closed clock guard holds the clock': [reserve, ...refusesClock(
     activeAt(130, { snapshot: { fresh: false } }), activeAt(130, { page: { events: null } }), activeAt(130, { page: { cursor: 2 } }),
     poll(null, a1),
@@ -220,7 +224,8 @@ const traces = {
   'a start needs a source': [reserve, ...refusesClock(startWith({}), poll(runA, a1, ['a', 'session_started', 120]))],
   'resume opens a run': [reserve, [startWith({ source: 'resume' }), observed(10)]],
   'end reasons govern closure': [reserve, ...refusesClock(endWith(), endWith(undefined, runA), endWith(1), endWith(' \t')),
-    ...['other', 'logout'].map(reason => [endWith(reason), observed(10)]), [endWith('clear', runA), observed(20)]],
+    ...['other', 'logout'].map(reason => [endWith(reason), observed(10)]), [endWith('clear', runA), observed(20)],
+    [observe(150, runA, [...history, start(125, 'a', 'clear')]), observed(40)]],
   'current observations price and future observations refuse': [reserve, [delayed(130), { spent: 10 }], [delayed(161), noClock]],
   'SR-1 and hook boundaries price one run and require its cut': [
     [emptyAt({ patch: { cycle_started_at: 0 } }, 0), 'admit', req],
@@ -232,6 +237,8 @@ const traces = {
     ...refusesClock(emptyAt(lostMark, 130), emptyAt({ cut: { dropped: undefined } }, 130), observe(130, [], [prefixEvent], prefix)),
     [emptyAt({ cut: { open_gaps: [{ session_id: 'b' }] } }, 130), observed(0)]],
 };
+for (const availability of ['running', undefined])
+  traces['orphan SID ' + availability] = [[observe(100, [{ ...running('x', 90), availability }]), noClock, req]];
 const balanced = { reason: 'admit', underuse: false }, paced = { reason: 'pacing', underuse: false };
 const weeklyEdges = [7500, 9000, 100, 0, 0];
 // The exporter folds prior and hysteresis into the bounds and signed errors.
@@ -350,7 +357,7 @@ for (const [name, trace] of entries(lifecycle)) cases[name] = async ({ f, act, i
   const declaration = first.input?.kind === 'close' ? proof : { ...landing, ...first.declaration },
     review = { ...approval, declaration, expected: previous, result: first.result ?? result, parent: first.parent ?? taskId, artifact };
   await f.enroll([{ ...task, state: 'reviewed', declaration }, ...(first.parent ? [{ ...task, id: first.parent, declaration }] : []), review], 2);
-  await rejects(f.write(2, { ...f.row, state: 'landed' }), /requires an action receipt/);
+  await deniesTransition(f.write, 2, { ...f.row, state: 'landed' });
   const files = { owned: agent, next: agent, foreign: 'other', sibling: agent };
   let target = previous;
   for (const [step, receipt = 'refused', effects = 0, state = 'reviewed'] of trace) { target = step.at ?? target;
@@ -399,6 +406,10 @@ function fixture(initial = [task]) {
     put(file, manifest);
     return { manifest, cut, file };
   };
+  let head;
+  host.reservations = { root, identity: host.identity, lock: host.lock, current: () => head };
+  const setHead = (policy, restriction) => head = { owners, roster, cut: archive(policy).cut,
+    revision: sha([policy, restriction]), operator: 0, revert: null, coverage: 'healthy', queued: false, ...restriction };
   const bookPath = actor => root + '/book-' + hash(ownerKey(actor)) + '.json';
   const path = bookPath(lead), read = (file = path) => parse(readFileSync(file));
   const bind = (patch = {}, opener = host) => {
@@ -422,12 +433,19 @@ function fixture(initial = [task]) {
     turn: 'turn', grant: action, ...patch }).act(patch?.task ?? taskId, action, input);
   const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: agent, protocol: 'v1',
     enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(taskId, reply, body);
-  const check = (input, request = null, patch = {}) => bind({ observation: sha(request ?? null), ...patch }, {
-    ...reopen({ cut: archive(input.policy).cut }, ownerKey({ ...lead, ...patch })), observe: host.observe ?? (() => input),
-  }).check(patch.task ?? taskId, request);
+  const prepare = (input, request = null, patch, reservations = host.reservations) => {
+    const actor = { ...lead, observation: sha(request), ...patch };
+    const api = bind(actor, { ...reopen({ cut: archive(input.policy).cut }, ownerKey(actor)), reservations,
+      observe: host.observe ?? ((_, __, _signal, head) => ({ revision: head?.revision, ...input })) });
+    return () => api.check(actor.task, request);
+  };
+  const check = (input, request, patch) => {
+    setHead(input.policy, input.restriction);
+    return prepare(input, request, patch)();
+  };
   return { host, slot, archive, enroll, offline, reopen, read, get book() { return read(); }, get row() { return read().rows[0]; },
     get rev() { return read().revision; }, get bytes() { return readFileSync(path, 'utf8'); },
-    path, bookPath, bind, write, act, stop, check };
+    path, bookPath, bind, write, act, stop, check, prepare, setHead };
 }
 const enrolledFixture = async (rows, revision) => {
   const f = fixture(rows);
@@ -436,7 +454,8 @@ const enrolledFixture = async (rows, revision) => {
 };
 function mockClock(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  t.mock.method(performance, 'now', Date.now);
+  mock.method(performance, 'now', Date.now);
+  t.after(() => mock.reset());
   return t.mock.timers;
 }
 const ask = (f, request = req) => f.check(firstObservation, request);
@@ -491,15 +510,12 @@ for (const sample of [null, diskSample]) diskTest('contended ' + Boolean(sample)
   const lock = flock(f);
   equal(lock, 0, 'retry lock probe after releasing the holder');
   f.slot.sample = diskSample;
-  // This retry checks admission after release. The contention call above measures wall time.
-  mockClock(t);
-  const start = Date.now();
-  const retry = await launch(f);
-  deepEqual(retry, granted, 'retry at ' + (Date.now() - start) + ' ms of 500 ms, lock probe ' + lock);
+  if (sample) mockClock(t);
+  deepEqual(await launch(f), granted);
 });
 
 for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded ' + hook, async (f, t) => {
-  const { host } = f, auth = host.authenticate, late = Promise.withResolvers(), timers = mockClock(t);
+  const { host } = f, auth = host.authenticate, late = Promise.withResolvers(), timers = t.mock.timers;
   let calls = 0, signal;
   const stall = (value, active) => {
     if (!active) return value;
@@ -522,7 +538,7 @@ for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded
 });
 
 const otherId = 'task:other', otherTask = { ...shadowTask, id: otherId }, foreign = { ...approval, parent: otherId }, onOther = { task: otherId };
-test('same-task approval required to admit', async t => {
+checkTest('same-task approval required to admit', async t => {
   const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
   deepEqual([await original.write(1, foreign).catch(error => error.message), await original.write(1, foreign, onOther)],
     ['scope unavailable', 2]);
@@ -550,7 +566,7 @@ test('legacy import refuses an orphan and uncertified evidence before publicatio
   const edited = await readQuestion();
   deepEqual([edited.note, edited.hold], [note, hold]);
 });
-test('caller, grant and scoped native receipt precede lookup and cached results', async () => {
+checkTest('native authorization before replay', async () => {
   const f = fixture(), input = { kind: 'work' }, action = 'work';
   const { bind, check, write, enroll, read, path, host } = f;
   const act = actor => f.act(input, action, actor);
@@ -652,20 +668,17 @@ test('legacy action uses only a certified original namespace', async () => {
 const cached = { ...resultHold, correction: null }, order = ['write', 'file-sync', 'rename', 'directory-sync'];
 const cuts = [['write', false], ['file-sync', false], ['rename', false], ['rename', true], ['directory-sync', true], ['failed-sync', true]];
 for (const [name, expected, deadline] of [
-  ['expiry', held], ['high', refused], ['default', held, 500], ['inherited', held, 10], ['late', granted],
+  ['expiry', held], ['high', refused], ['default', held, 500], ['inherited', held, 10], ['late', granted, 500],
 ]) diskTest('cut ' + name, async (f, t) => {
   const { slot, host } = f, late = name === 'late';
-  const timers = deadline && mockClock(t);
+  const { timers } = t.mock;
   if (deadline < 500) host.checkDeadline = () => deadline;
   host.cut = (_, step) => {
     if (step !== (late ? 'rename' : 'file-sync')) return;
     if (name === 'expiry') slot.now = 180;
     if (name === 'high') slot.sample.bytes = high;
     if (deadline) timers.setTime(deadline);
-    if (late) {
-      deepEqual([flock(f), grants(f)], [1, 1]);
-      execFileSync('sleep', ['0.55']);
-    }
+    if (late) deepEqual([flock(f), grants(f)], [1, 1]);
   };
   const { reason, trace } = await ask(f);
   deepEqual([[reason, grants(f)], trace, fs.existsSync(f.path + '.tmp')], [expected, late ? { late } : undefined, false]);
@@ -673,7 +686,7 @@ for (const [name, expected, deadline] of [
   if (late) {
     delete host.cut;
     await withDiskLock(f, () => { slot.sample = null; });
-    deepEqual([await launch(f), await launch(f, nextRequest)], [['reservation', 1], [unknownDisk, 1]]);
+    deepEqual([await launch(f), await launch(f, nextRequest)], [[replayed, 1], [unknownDisk, 1]]);
   }
 });
 const fsyncError = 'fsync failed';
@@ -712,6 +725,7 @@ for (const request of [null, req]) diskTest('failed sync ' + (request ? 'grant' 
 });
 for (const [name, prove] of entries(cases)) test(name, async t => {
   const admission = Object.hasOwn(traces, name) || name.startsWith('H6 disk ');
+  if (admission && name !== 'H6 disk contended true') mockClock(t);
   const f = fixture([admission ? shadowTask : task]);
   const intent = (id = 'action') => f.row.actions.find(action => action.id === id);
   const native = { runs: 0, lookup: () => undefined,
@@ -882,14 +896,17 @@ function world(journal, now, until = now) {
   const seen = journal.filter(row => (row[5] ?? row[2]) <= until), open = new Map(seen.map(([id, kind, at]) => [id, kind === 'session_started' ? at : null]));
   return observe(now, [...open].map(([id, from]) => from === null ? stoppedSession(id) : running(id, from)), seen);
 }
-const pair = async () => {
-  const f = await enrolledFixture([shadowTask, otherTask]);
-  await f.write(1, approval);
-  await f.write(2, foreign, onOther);
+const deniesTransition = (write, ...args) => rejects(write(...args), /requires an action receipt/);
+const legacyShadow = (...ids) => ({ at: 90, grants: ids.map(id => ({ id, account, at: 90, cut: { cursor: 0 } })), stop: null });
+const pair = async peerTask => {
+  const f = await enrolledFixture([shadowTask, otherTask, approval, foreign]);
+  if (peerTask) await f.enroll([peerTask, approval], 1, peer);
   return f;
 };
-async function play(journal, steps, last, mask, { slots, books } = {}) {
-  const f = books ? await enrolledFixture(books) : await pair();
+async function play(journal, steps, last, mask, { slots, books, state } = {}) {
+  const peerTask = state && { ...shadowTask, state, shadow: legacyShadow('a') };
+  const f = books ? await enrolledFixture(books) : await pair(peerTask);
+  if (peerTask) await deniesTransition(f.write, 1, { ...peerTask, state: 'ready' }, peer);
   let polls = 0, reason;
   const poll = async (now, sid, index, until) => {
     const input = world(journal, now, until);
@@ -906,7 +923,8 @@ async function play(journal, steps, last, mask, { slots, books } = {}) {
   const saved = f.bytes;
   await poll(last, null, spent.length - 1);
   equal(f.bytes, saved);
-  if (books) equal(f.book.rows.some(row => 'owned' in row.shadow), spent.includes(null));
+  if (books) equal(f.book.rows.some(row => row.shadow?.owned), spent.includes(null));
+  if (books?.length > 1) equal((await poll(last, 'b', 0)).reason, noClock);
   return [...spent, reason];
 }
 const admitA = [100, 'a', 0], stopA = stop(130), admitB = [120, 'b', 1];
@@ -915,30 +933,30 @@ const book = (at, cursor, completed, [after, remaining = 100, extra, granted = 1
   shadow: { at, cursor, completed, owned: { a: { account, at: granted, after, remaining, ...extra } } } });
 const seeded = (history, now, expected, ...books) => [history, [], now, expected, { books }];
 const clockRows = {
+  ...fromEntries(['landed', 'closed'].map(state => [state, [closed, [[130, 'b']], 130, [0, 0, reserved], { slots: 1, state }]])),
   'A-F1 restart spend is poll-invariant': [[...closed, start(130)], [admitA, 125, 135, 150], 150, [30, 0]],
-  'C-F1 handoff keeps the former owner interval': [[a1, stop(200), start(220)], [admitA, 205, [210, 'a', 1], 225], 230, [90, 10]],
-  'B-F2 reused id never revives the former owner': [[a1, stopA, start(140)], [admitA, 120, [135, 'a', 1], 145], 150, [20, 10]],
-  'D-F2 running incumbent holds the slot for any requester': [history, [admitA, 115, admitB], 125, [15, 0, 'reservation'], { slots: 1 }],
-  'D-F2 pending grant holds its slot until the task ends': [[], [admitA, admitB, 'drop', [130, 'b', 1]], 140, [0, 0, 'admit'], { slots: 1 }],
-  'RV-1 clock behind the last accepted check refuses': [history, [admitA, [150, null, 0], [140, null, 0]], 150, [40, 0, noClock]],
-  'a forward-stepped grant keeps every second and refuses its task after the clock steps back': [late, [[500, 'a', 0], [130, null, 0, 600]], 600, [3, 0, noClock]],
-  'a forward-stepped grant refuses only its sid, never a fresh one': [late, [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], 600, [3, 0, 'reservation']],
+  'C-F1 cross-task collision': [[a1, stop(200), start(220)], [admitA, 205, [210, 'a', 1], 225, [229, 'a', 1]], 230, [100, 0, reserved]],
+  'B-F2 fresh SID clock': [[a1, stopA, start(140, 'b')], [admitA, 120, [135, 'b', 1], 145], 150, [20, 10]],
+  'D-F2 incumbent occupies slot': [history, [admitA, 115, admitB], 125, [15, 0, 'reservation'], { slots: 1 }],
+  'D-F2 drop retains occupancy': [[], [admitA, admitB, 'drop', [3700, 'b', 1]], 3710, [0, 0, 'reservation'], { slots: 1 }],
+  'RV-1 backward clock refuses': [history, [admitA, [150, null, 0], [140, null, 0]], 150, [40, 0, noClock]],
+  'forward grant preserves spend across clock rollback': [late, [[500, 'a', 0], [130, null, 0, 600]], 600, [3, 0, noClock]],
+  'forward grant fences its RID': [late, [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], 600, [3, 0, reserved]],
   'B-F1 a consistent replay is not charged twice': seeded([a1, stopA], 150, [20], book(135, 2, 20, [0, 80, { released: true }])),
   'C-F2 a partial legacy history refuses': seeded(history, 150, [null], book(120, 5, 0, [5])),
   'D-F1 a seeded completed total above the replayed closed spend refuses': seeded([a1, stopA], 150, [null], book(135, 2, 50, [0, 50, { released: true }])),
   'a lost total above the replayed spend refuses': seeded(history, 150, [null], book(135, 1, 0, [0, 0])),
   'RV-2 a re-granted sid with open time above the lost interval refuses': seeded([start(10), stop(70), a1, stop(250)], 300, [null], book(200, 3, 60, [2, 940], shadowTask, 1000)),
-  'a transfer splits one running incarnation at the grant': seeded(history, 250, [90, 50], book(150, 1, 0, [0, 90]), book(210, 1, 0, [1, 100, {}, 200], otherTask)),
+  'transfer splits running spend at grant': seeded(history, 250, [90, 50], book(150, 1, 0, [0, 90]), book(210, 1, 0, [1, 100, {}, 200], otherTask)),
   'a closed run must match its grant provider': seeded(closed, 150, [null], book(135, 2, 0, [0, 100, { account: codex }])),
 };
-test('admission clock rows hold under every poll order', async () => {
-  for (const [name, [journal, steps, last, expected, options]] of entries(clockRows)) {
-    for (let mask = 0; mask < 1 << steps.filter(step => typeof step === 'number').length; mask++) {
-      deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, name + ' ' + mask);
-    }
-  }
+checkTest('admission clock rows', async t => {
+  for (const [name, [journal, steps, last, expected, options]] of entries(clockRows)) await t.test(name, async () => {
+    for (let mask = 0; mask < 1 << steps.filter(step => typeof step === 'number').length; mask++)
+      deepEqual((await play(journal, steps, last, mask, options)).slice(0, expected.length), expected, String(mask));
+  });
 });
-test('the roster must agree with the open run, and each sid keeps event order', async () => {
+checkTest('roster, run and event order agree', async () => {
   const { check } = await pair();
   await check(firstObservation, req);
   for (const [journal, patch, expected] of [
@@ -953,23 +971,139 @@ test('the roster must agree with the open run, and each sid keeps event order', 
   const input = observe(125, runA, [a1, ['a', 'turn_started', 130]]);
   deepEqual((await check(input)).spent, null);
 });
-test('H2: evidence is required only for a declared tree', async () => {
-  const { tree, ...declaration } = shadowTask.declaration, f = await enrolledFixture([{ ...shadowTask, declaration }]);
-  await f.write(1, { ...approval, declaration });
-  equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, 'admit');
-});
-const shadow = { at: 90, grants: [{ id: 'z', account, at: 90, cut: { cursor: 0 } }], stop: null };
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
-test('slots and sids are read from every registered owner book', async () => {
-  const f = await pair();
-  await f.enroll([{ ...shadowTask, shadow }], 1, peer);
-  const ask = async (id, slots) => (await f.check(emptyAt({ slots }), request(id))).reason;
-  deepEqual([await ask('z'), await ask('b', 1), await ask('b')], ['reservation', 'reservation', 'admit']);
+async function unchanged(f, run, expected) {
+  const before = f.bytes, result = await run(), after = f.bytes;
+  if (after !== before) writeFileSync(f.path, before);
+  deepEqual([result, after], [expected, before]);
+}
+checkTest('current cap', async t => {
+  const f = await pair(shadowTask), path = f.bookPath(peer), book = f.read(path), [row] = book.rows;
+  const before = f.bytes, high = emptyAt({ slots: 8 });
+  const ask = async (input, launch = req) => (await checkClock(f, input, launch)).reason;
+  const seed = (...ids) => {
+    writeFileSync(f.path, before);
+    row.shadow = legacyShadow(...ids);
+    put(path, book);
+  };
+  seed(1);
+  await t.test('numeric legacy RID', async () => {
+    equal((await f.check(observe(90), null, peer)).spent, 0);
+    equal(await ask(high, request('1')), noClock);
+    deepEqual(f.read(path), book);
+  });
+  seed('z');
+  await t.test('peer occupancy', async () => deepEqual(
+    [await ask(high, request('z')), await ask(emptyAt({ slots: 1 })), await ask(high, request('1'))], [reserved, reserved, 'admit']));
+  const fill = count => seed(...Array.from({ length: count }, (_, i) => 'z' + i));
+  const revert = { at: 1 }, queued = { queued: true };
+  for (const [restriction, expected = 'admit', count = 6, queueEligible] of [
+    ...[false, true].map(locked => [{ operator: 2, revert: { ...revert, locked } }]),
+    ...[0, 1].map(operator => [{ operator, revert }, reserved]),
+    [{ coverage: 'lost' }], [{ coverage: 'lost' }, reserved, 7],
+    [{ queued: undefined }, unknownPolicy], [queued, reserved], [queued, 'admit', 6, true],
+  ]) await t.test(stringify([restriction, count, queueEligible]), async () => {
+    fill(count);
+    equal(await ask({ ...high, restriction, queueEligible }), expected);
+  });
+  await t.test('coverage recovers at seven', async () => {
+    fill(7);
+    equal(await ask({ ...high, restriction: { coverage: 'unknown' } }), unknownPolicy);
+    equal(await ask(emptyAt({ slots: 8 }, 190)), 'admit');
+    deepEqual(f.read(path), book);
+  });
+  const lower = () => f.setHead({ ...high.policy, slots: 6 });
+  fill(6);
+  const over = (name, run) => t.test(name, () => unchanged(f, async () => (await run()).reason, reserved));
+  const stale = f.prepare(high, req);
+  lower();
+  await over('cap first', stale);
+  f.host.beforeWrite = lower;
+  await over('before publish', () => f.check(high, req));
+  f.host.beforeWrite = undefined;
+  equal(await ask(high), 'admit');
+  lower();
+  await over('admit first', f.prepare(high, nextRequest));
 });
-test('an unimported peer, an unregistered book file or a corrupt peer book refuses the clock', async () => {
+checkTest('last slot and retry', async t => {
+  const f = await pair(shadowTask), input = emptyAt({ slots: 1 }), other = request('c', codex);
+  f.setHead(input.policy);
+  const queue = async (...args) => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    f.host.beforeWrite = () => { entered.resolve(); return release.promise; };
+    const call = f.prepare(input, ...args)();
+    await Promise.race([entered.promise, call]);
+    return () => { release.resolve(); return call; };
+  };
+  const old = f.bytes, otherRun = await queue(other, peer), original = await queue(req);
+  delete f.host.beforeWrite;
+  const winner = await f.prepare(input, req)(), retry = await original(), refused = await otherRun();
+  const replay = { reason: replayed, grants: winner.grants };
+  await t.test('shared root', () => {
+    deepEqual([winner.reason, refused.reason, retry, f.row.shadow.grants, f.read(f.bookPath(peer)).rows[0].shadow],
+      ['admit', reserved, replay, winner.grants, undefined]);
+  });
+  await t.test('split root', async () => {
+    const split = await pair(shadowTask);
+    equal((await split.prepare(input, other, peer, f.host.reservations)()).reason, unknownPolicy);
+  });
+  await recovery(t, f, () => f.prepare(input, req)(), { old, next: f.bytes, result: winner, replay });
+});
+const dispositionAt = (input, grant, proof) => ({ ...input, dispositions: new Map([[grant.id, { binding: grant.binding, ...proof }]]) });
+checkTest('spare capacity replay', async t => {
+  const f = await pair(shadowTask), path = f.bookPath(peer), other = readFileSync(path);
+  const intent = { ...req, brief: 'original', launch: [] }, fresh = { id: 'fresh' }, slots = { slots: 2 };
+  const opening = observe(100, [], [prefixEvent], slots);
+  const [grant] = (await f.check(opening, intent)).grants;
+  const ask = (input, change, actor) => f.check(input, { ...intent, ...change }, actor);
+  const twins = async (input, stage) => {
+    const saved = f.bytes;
+    await t.test(stage + ' foreign retry', async () => {
+      const { reason, grants } = await ask(input, {}, peer);
+      deepEqual([reason, grants, f.bytes, readFileSync(path)], [reserved, [], saved, other]);
+    });
+    writeFileSync(path, other);
+    await t.test(stage + ' fresh ID', async () => {
+      equal((await ask(input, fresh, peer)).reason, 'admit');
+      deepEqual([f.bytes, f.read(path).rows[0].shadow.grants[0].id], [saved, 'fresh']);
+    });
+    writeFileSync(path, other);
+  };
+  await twins(opening, 'active');
+  const journal = [prefixEvent, start(95), stop(120)];
+  deepEqual((await f.check(observe(121, stopped, journal))).grants, [grant]);
+  journal.push(start(125, 'a', 'resume'), stop(135));
+  const snapshot = (sessions = stopped) => observe(140, sessions, journal, slots);
+  const input = snapshot(), terminal = { kind: 'terminal' }, mixed = [running('a', 125), ...stopped];
+  for (const [name, reading, reason] of [
+    ...[mixed, mixed.toReversed()].map(sessions => ['ambiguous roster', snapshot(sessions), noClock]),
+    ...[undefined, 'invalid'].map(revision => ['unvalidated revision', { ...input, restriction: { revision } }, unknownPolicy]),
+  ]) await t.test(name, () => unchanged(f,
+    async () => (await f.check(dispositionAt(reading, grant, terminal))).reason, reason));
+  const settled = { ...grant, spent: 35, receipt: { binding: grant.binding, ...terminal } };
+  await t.test('settlement retains 35 seconds', async () => {
+    deepEqual((await f.check(dispositionAt(input, grant, terminal))).grants, [settled]);
+    for (const through_seq of [1, 4]) equal((await f.check(observe(140, stopped,
+      journal.slice(through_seq), { first: through_seq + 1, cut: { dropped: { through_seq } } }))).spent, 35);
+  });
+  const { grants: [, pending] } = await f.check(input, nextRequest);
+  for (const change of [null, { brief: 'changed' }, { account: codex }, { launch: ['changed'] }])
+    await t.test(stringify(change), () => unchanged(f, async () => {
+      const { reason, grants } = await ask(input, change);
+      return [reason, grants];
+    }, change ? [reserved, []] : [replayed, [settled]]));
+  await twins(input, 'settled');
+  await f.write(f.rev, { ...shadowTask, state: 'dropped' });
+  input.policy.slots = 1;
+  for (const fenced of [false, true]) {
+    await f.check(dispositionAt(input, pending, { kind: 'no-effect', fenced }));
+    equal((await ask(input, fresh, peer)).reason, fenced ? 'admit' : reserved);
+  }
+  equal((await f.check(input, nextRequest)).grants[0].receipt.fenced, true);
+});
+checkTest('missing, unregistered or corrupt peer books hold', async () => {
   const f = await pair(), reason = async () => (await f.check(firstObservation, nextRequest)).reason;
-  const key = ownerKey(peer);
-  f.host.owners.set(key, f.offline([], 0, peer).owners.get(key));
+  f.offline([], 0, peer);
   deepEqual(await reason(), noClock);
   await f.enroll([], 0, peer);
   deepEqual([await reason(), (await f.check(firstObservation, null, peer)).reason], ['admit', 'unknown-task']);
@@ -1045,45 +1179,23 @@ test('protected acts bind result type, pending plans and replay', async () => {
   equal(await f.act(undefined, 'w', onOther), 'done');
   await denied(f.act({ kind: 'x' }, 'x'));
 });
-test('admission reads windows, sids, clear restarts, repeated stalls, accounts and sizes', async () => {
-  const f = await pair(), g = fixture(), other = { ...lead, project: 'other' };
-  equal((await f.check(firstObservation, request('a', 0))).reason, unknownPolicy);
-  for (const patch of [{ cycle: 1 }, { cycle: '' }, { used_percent: -1 }]) equal((await f.check(emptyAt({ patch }), req)).reason, 'unknown-window');
-  equal((await f.check(occupied('x'), req)).reason, 'admit');
-  equal((await f.check(observe(150, runA, [...history, start(125, 'a', 'clear')]))).spent, 40);
-  for (const patch of [null, {}]) await f.check(idle(160, 0, patch));
-  equal(f.book.rows.at(-1).reason, 'stall');
-  await g.enroll([{ ...shadowTask, declaration: { ...shadowTask.declaration, size: '1' } }], 1, other);
-  equal((await g.check(firstObservation, null, other)).reason, 'unknown-size');
-});
-test('terminal peer rows free their slot and stay terminal', async () => {
-  for (const state of ['landed', 'closed']) {
-    const f = await pair(), row = { ...shadowTask, state, shadow };
-    await f.enroll([row], 1, peer);
-    await f.write(1, row, peer);
-    await rejects(f.write(2, { ...row, state: 'ready' }, peer), /requires an action receipt/);
-    equal((await f.check(emptyAt({ slots: 1 }), nextRequest)).reason, 'admit');
+checkTest('declared tree, pricing time, usage, horizon and pacing schema', async () => {
+  const { tree: _, ...base } = shadowTask.declaration;
+  for (const [patch, expected] of [[{ tree: null }, 'evidence'], [{}, 'admit'], [{ size: '1' }, 'unknown-size']]) {
+    const declaration = { ...base, ...patch };
+    const f = await enrolledFixture([{ ...shadowTask, declaration }]);
+    await f.write(1, { ...approval, declaration });
+    equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, expected);
   }
-});
-test('a terminal grant keeps its slot only while its own sid runs', async () => {
-  const f = await pair();
-  await f.enroll([{ ...shadowTask, state: 'landed', shadow }], 1, peer);
-  const own = observe(100, [running('z', 95)], [start(95, 'z')], { slots: 1 });
-  const other = observe(100, [running('x', 95)], [], { cut: { open_gaps: [{ session_id: 'z' }] } });
-  for (const [input, expected] of [[own, 'reservation'], [other, 'admit']]) equal((await f.check(input, nextRequest)).reason, expected);
-});
-test('admission binds a declared null tree, pricing time, used share, horizon and the pace schema', async () => {
-  const declaration = { ...shadowTask.declaration, tree: null }, f = await enrolledFixture([{ ...shadowTask, declaration }]), g = await pair();
-  await f.write(1, { ...approval, declaration });
+  const g = await pair();
   for (const pricing of [{ gross: -1 }, { gross: null }, ...[[1], [1, null], weeklyEdges.slice(1),
     weeklyEdges.with(0, 9001), weeklyEdges.with(0, 7500.5), weeklyEdges.with(2, 0), weeklyEdges.with(3, null),
     weeklyEdges.with(4, '0'), [...weeklyEdges, 0]].map(edges => ({ edges }))])
     await rejects(g.check(emptyAt({ pricing })), invalidPolicy);
   equal((await g.check(emptyAt({ pricing: { edges: weeklyEdges } }), request('weekly'))).reason, 'admit');
-  equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, 'evidence');
   for (const [input, expected, id] of [[{ ...firstObservation, pricedAt: 101 }, unknownPolicy], [{ ...firstObservation, pricedAt: 99 }, 'admit', 'd'],
-    [emptyAt({ used: 10, pricing: { gross: 20 } }), 'pacing'], [emptyAt({ pricing: { gross: 18 } }, 950), 'admit'],
-    ...[1000, 1001].map(now => [emptyAt(undefined, now), unknownPolicy, 'c'])])
+    [emptyAt({ used: 10, pricing: { gross: 20 } }), 'pacing'], [emptyAt({ pricing: { gross: 18 } }, 9950), 'admit'],
+    ...[10000, 10001].map(now => [emptyAt(undefined, now), unknownPolicy, 'c'])])
     equal((await g.check(input, request(id))).reason, expected);
 });
 test('a reviewer signature promotes a ready task to reviewed', async () => {
@@ -1104,7 +1216,7 @@ test('a replayed landing receipt lands only once the target holds it', async () 
     equal(f.row.state, state);
   }
 });
-test('a missing event provider cannot match an account prefix', async () => {
+checkTest('a missing event provider cannot match an account prefix', async () => {
   const target = 'undefined:work', f = await enrolledFixture([book(100, 0, 0, [0, 100, { account: target }])]);
   const input = poll([running('a', 110, target)], a1), [event] = input.events.result.events;
   delete event.provider;

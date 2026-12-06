@@ -70,20 +70,23 @@ function meter({ usage, now }, account, name) {
 }
 const openRun = list => list.at(-1)?.end === undefined ? list.at(-1) : undefined;
 const mark = (history, n, event = history[n - history[0]?.seq]) => event && [event.seq, event.session_id, event.at];
-const terminal = row => ['landed', 'closed', 'dropped'].includes(row.state);
+const recoverable = value => plain(value) && same(value, JSON.parse(JSON.stringify(value)));
 function incarnations(history, latest, observed) {
   const runs = new Map([...latest.keys()].map(id => [id, []])), last = new Map();
   for (const { session_id: id, provider, kind, at, seq, detail, source } of history) {
     const list = runs.get(id), open = list && openRun(list), window = [detail?.start, detail?.start_latest];
     if (!list) continue;
     if (typeof provider !== 'string' || !String(latest.get(id).account).startsWith(provider + ':')) return;
+    if (!ordered(at, observed)) return;
     if (source === 'supervisor') {
-      if (kind === 'run_started' && (open?.window || !ordered(...window))) return;
-      if (kind === 'run_started') open ? open.window = window : list.push({ window, seq });
-      else if (kind === 'run_ended' && open) open.end = at;
+      if (kind === 'run_started') {
+        if (open?.window || !ordered(...window)) return;
+        if (open) open.window = window;
+        else list.push({ window, seq });
+      } else if (kind === 'run_ended' && open) open.end = at;
       continue;
     }
-    if (!ordered(at, observed) || at < (last.get(id) ?? at)) return;
+    if (at < (last.get(id) ?? at)) return;
     last.set(id, at);
     if (open) open.idle = ['session_started', 'session_ended', 'turn_started', 'compacted'].includes(kind) ? undefined :
       ['idle', 'turn_completed'].includes(kind) ? open.idle ?? at : open.idle;
@@ -97,44 +100,51 @@ function incarnations(history, latest, observed) {
   }
   return runs;
 }
-const byCut = (a, b) => a.cut.cursor - b.cut.cursor || a.at - b.at;
 function spend(grants, runs, t, closed) {
   const total = new Map();
   for (const [id, list] of runs) {
-    const owned = grants.filter(grant => grant.id === id).sort(byCut);
+    const owned = grants.filter(grant => grant.id === id);
     for (const { hook, window, end, seq } of list) {
       if (closed && !(end <= t)) continue;
       let from = window && !ordered(window[0], hook, window[1]) ? window[0] : hook;
       for (let k = owned.findLastIndex(grant => grant.cut.cursor < seq); k < owned.length; k++) {
         const to = Math.min(Math.max(owned[k + 1]?.at ?? Infinity, from), end ?? t, t);
-        if (k >= 0 && to > from) total.set(owned[k].row, (total.get(owned[k].row) ?? 0) + to - from);
+        if (k >= 0 && to > from) {
+          const grant = owned[k], key = grant.binding ? grant : grant.row;
+          total.set(key, (total.get(key) ?? 0) + to - from);
+        }
         from = Math.max(from, to);
       }
     }
   }
   return total;
 }
-// Interim entry: the completeness test is a contiguous retained history through the cursor holding every live grant's mark, with no
-// dropped run event and no uncovered run interval after a grant. A run is identified by sid, hook start or SR-1 start window and account.
-function clock(books, task, previous, { state, events, now }) {
+const bookGrants = rows => rows.flatMap(row =>
+  (row.shadow?.grants ?? Object.entries(row.shadow?.owned ?? {}).map(([id, { account, at, after }]) =>
+    ({ id, account, at, cut: { cursor: after } }))).map(grant => ({ ...grant, row })));
+function clock(bindings, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history, cut } = events?.result ?? {};
   const observed = snapshot?.observed_at, dropped = cut?.dropped, first = +cut?.oldest?.seq || 1;
   if (snapshot?.fresh !== true || snapshot.current !== true || !ordered(observed, now) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
       !Array.isArray(history) || (history.at(-1)?.seq ?? 0) !== cursor || !Array.isArray(sessions) || (dropped !== null && dropped?.through_seq !== first - 1) ||
       history.some((event, index) => event.seq !== index + first)) return;
-  const grants = books.flat().flatMap(row => (row.shadow?.grants ?? Object.entries(row.shadow?.owned ?? {}).map(([id, claim]) =>
-    ({ id, account: claim.account, at: claim.at, cut: { cursor: claim.after, event: mark(history, claim.after) } }))).map(grant => ({ ...grant, row }))
-    .filter(({ id, row }) => !terminal(row) || sessions.some(session => session.id === id && session.availability !== 'stopped')));
+  const grants = bindings.filter(grant => !grant.receipt);
+  for (const { row, cut } of grants) if (!row.shadow.grants) cut.event = mark(history, cut.cursor);
   const gaps = cut?.open_gaps;
   if (!Array.isArray(gaps) || [...gaps, ...history.filter(event => event.kind === 'run_gap').map(event => event.detail)].some(gap => gap?.covered_by == null &&
       grants.some(grant => (gap?.account_id ?? grant.account) === grant.account && (gap?.session_id ?? grant.id) === grant.id &&
         !ordered(gap?.to, grant.at)))) return;
-  const latest = new Map(grants.sort(byCut).map(grant => [grant.id, grant]));
+  const latest = new Map(grants.sort((a, b) => a.cut.cursor - b.cut.cursor || a.at - b.at).map(grant => [grant.id, grant]));
+  const roster = new Map();
+  for (const session of sessions) {
+    if (!text(session?.id) || roster.has(session.id)) return;
+    roster.set(session.id, session);
+  }
   const runs = incarnations(history, latest, observed);
   if (!runs || !grants.every(({ cut }) => ordered(first - 1, cut?.cursor, cursor) && same(cut.event, mark(history, cut.cursor))) ||
       ![...runs].every(([id, list]) => {
-        const open = openRun(list), session = sessions.find(row => row.id === id);
+        const open = openRun(list), session = roster.get(id);
         return open ? session?.availability === 'running' && session.account_id === latest.get(id).account &&
           (Number.isFinite(open.hook) && session.active_since === open.hook || ordered(open.window?.[0], session.active_since, open.window?.[1])) :
           !session || session.availability === 'stopped';
@@ -142,17 +152,16 @@ function clock(books, task, previous, { state, events, now }) {
   const legacy = previous.owned && Object.values(previous.owned);
   if (legacy && ((spend(grants, runs, previous.at, true).get(task) ?? 0) < (previous.completed ?? 0) ||
       (spend(grants, runs, previous.at).get(task) ?? 0) < task.declaration.size - Math.min(...legacy.map(claim => claim.remaining)))) return;
-  return { grants, runs, latest, spent: spend(grants, runs, now) };
+  return { runs, latest, roster, amounts: spend(grants, runs, now) };
 }
+const bookName = key => 'book-' + hash(key) + '.json';
 function peerBooks(root, owners, own) {
   const files = new Set(readdirSync(root).filter(name => /^book-.+\.json$/.test(name))), books = [];
-  for (const [key, { offlineImport, tasks }] of owners) {
-    const name = 'book-' + hash(key) + '.json';
-    files.delete(name);
+  for (const [key, { tasks }] of owners) {
+    const file = bookName(key);
+    files.delete(file);
     if (key === own) continue;
-    try { books.push(validateBook(read(join(root, name)), JSON.parse(key), tasks).rows); } catch (error) {
-      if (error.code !== 'ENOENT' || offlineImport) return;
-    }
+    try { books.push(...validateBook(read(join(root, file)), JSON.parse(key), tasks).rows); } catch { return; }
   }
   return files.size ? undefined : books;
 }
@@ -160,22 +169,23 @@ const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
 const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
   decision.state === 'approved' && same(decision.declaration, task.declaration);
-function admission(task, rows, { now, pricedAt = now, request: { id, account, scope }, source, state, policy },
-  claims, latest, remaining, windows) {
+function admission(task, rows, { now, pricedAt = now, request: { account, scope }, source, policy, queueEligible }, head,
+  occupied, remaining, windows, session) {
   const { declaration } = task;
   if (!may(task, ['declared', 'running'])) return 'held';
   if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !same(scope, declaration.scope)) return 'scope';
   if (declaration.tree !== undefined && (!declaration.target || source?.target !== declaration.target ||
       source.hull?.verdict !== 'pass' || !treeMatches(source.hull.candidate, declaration.tree) ||
       !treeMatches(source.hull.base, source.target) || !checksPassed(source.gate, declaration.sha, declaration.checks))) return 'evidence';
-  if (!/^[a-z0-9][\w-]*$/i.test(id ?? '') || claims.has(id) || !Number.isInteger(policy?.slots) ||
-      claims.size >= policy.slots || remaining <= 0 || latest.get(id)?.at >= now ||
-      state.result.sessions.some(session => session.id === id && session.availability !== 'stopped')) return 'reservation';
+  const { operator, revert, coverage, queued } = head;
+  if (occupied >= policy.slots || remaining <= 0 || session && session.availability !== 'stopped' ||
+      occupied >= 6 && (revert?.at >= operator || queued && queueEligible !== true || occupied > 6 && coverage === 'lost'))
+    return 'reservation';
   const pacing = policy.accounts?.[account]?.windows;
-  const { id: review, rate } = declaration.rateReview ?? {};
-  if (!windows?.size || !review || !positive(rate) || !ordered(pricedAt, now)) return 'unknown-policy';
-  if ([...windows.values()].includes(undefined)) return 'unknown-window';
-  if ([...windows.values()].some(exhausted)) return 'exhausted';
+  const { id: review, rate } = declaration.rateReview ?? {}, usage = [...windows.values()];
+  if (!usage.length || !review || !positive(rate) || !ordered(pricedAt, now)) return 'unknown-policy';
+  if (usage.includes(undefined)) return 'unknown-window';
+  if (usage.some(exhausted)) return 'exhausted';
   let underuse = false;
   for (const [name, window] of windows) {
     const pace = pacing?.[name];
@@ -199,37 +209,76 @@ function admission(task, rows, { now, pricedAt = now, request: { id, account, sc
   }
   return underuse ? 'underuse' : 'admit';
 }
-function check(id, input, { rows, records, stageOnce }, peers, entries) {
-  const task = rows.get(id);
-  const { now, request, policy } = input;
+const undecided = (reason, { stop = null, grants = [] } = {}) => ({ reason, spent: null, stop, grants });
+const grantRecord = ({ row, ...grant }) => grant;
+function check(request, { book, peers, actor, head: { decision } }, entries, input) {
+  const { rows, records, stageOnce } = book, task = rows.get(actor.task);
+  if (!task) return { reason: 'unknown-task' };
   const previous = task.shadow ?? {};
-  const { size, accounts } = task.declaration;
+  const hold = reason => undecided(reason, previous);
+  if (!peers) return hold('unknown-clock');
+  const bindings = bookGrants([...records, ...peers]), ids = Map.groupBy(bindings, grant => grant.id);
+  let binding;
+  if (request) {
+    if (!text(request.id) || !/^[a-z0-9][\w-]*$/i.test(request.id) || !recoverable(request))
+      return hold('reservation');
+    binding = digest([scopeOf(actor), task.declaration, request], canonical);
+    const matches = ids.get(request.id), grant = matches?.[0];
+    if (grant) return matches.length === 1 && grant.row === task && grant.binding === binding
+      ? { reason: 'existing-grant', grants: [grantRecord(grant)] }
+      : { reason: 'reservation', grants: [] };
+    if ([...ids].some(([id, grants]) => !text(id) || grants.length > 1)) return hold('unknown-clock');
+    if (!valid({ operator: integer, revert: value => value === null || valid({ at: integer }, value),
+      coverage: value => ['healthy', 'lost'].includes(value), queued: value => typeof value === 'boolean' }, decision))
+      return hold('unknown-policy');
+  }
+  if (!entries) return;
+  if (!input) return hold('unknown-policy');
+  const { now, policy } = input, { size, accounts } = task.declaration;
   if (!positive(size)) return { reason: 'unknown-size' };
-  const model = peers && clock([records, ...peers], task, previous, input);
-  if (!model)
-    return { reason: 'unknown-clock', spent: null, stop: previous.stop ?? null, grants: previous.grants ?? [] };
-  const { grants, runs, latest } = model, { sessions } = input.state.result, history = input.events.result.events;
+  const model = clock(bindings, task, previous, input);
+  if (!model) return hold('unknown-clock');
+  const { runs, latest, roster, amounts } = model;
+  if (request) for (const { id, availability, visitor } of roster.values()) {
+    if (availability !== 'stopped' && !latest.has(id) && (visitor !== true || ids.has(id))) return hold('unknown-clock');
+  }
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
-  const spent = model.spent.get(task) ?? 0, remaining = Math.max(0, size - spent);
-  const claims = new Map([...latest].filter(([sid, { cut, row }]) =>
-    openRun(runs.get(sid)) || !terminal(row) && !runs.get(sid).some(run => run.seq > cut.cursor)));
-  const own = [...claims.values()].filter(grant => grant.row === task);
+  const kept = bindings.filter(grant => grant.row === task);
+  const spent = kept.reduce((sum, grant) => sum + (grant.spent ?? amounts.get(grant) ?? 0), amounts.get(task) ?? 0);
+  const remaining = Math.max(0, size - spent);
+  const occupied = latest.size;
+  const dispositions = input.dispositions;
+  for (const [id, receipt] of dispositions instanceof Map ? dispositions : []) {
+    const grant = latest.get(id), list = runs.get(id);
+    if (grant?.row !== task || !grant.binding) continue;
+    if (!openRun(list) && receipt?.binding === grant.binding && recoverable(receipt) &&
+        (receipt.kind === 'terminal' || receipt.kind === 'no-effect' && receipt.fenced === true &&
+          !list.some(run => run.seq > grant.cut.cursor))) {
+      Object.assign(grant, { receipt, spent: amounts.get(grant) ?? 0 });
+      latest.delete(id);
+    }
+  }
+  const own = kept.filter(grant => latest.get(grant.id) === grant);
   const depleted = own.some(grant => [...windows(grant.account).values()].some(exhausted));
   const stop = previous.stop ?? (spent >= 2 * size ? 'twice-size' : depleted ? 'exhausted' : null);
   for (const { id, account } of own) {
-    const at = openRun(runs.get(id))?.idle, session = sessions.find(row => row.id === id);
+    const at = openRun(runs.get(id))?.idle, session = roster.get(id);
     if (session?.activity !== 'idle' || !['idle', 'turn_ended'].includes(session.live_activity?.state) || !may(task, ['running']) ||
         !Number.isFinite(at) || now - at < policy.stallSeconds ||
         [...windows(account).values()].some(window => !window || exhausted(window))) continue;
     stageOnce(entries, incident(task, ['stall', id, at], { reason: 'stall', session: id, at }));
   }
-  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, input, claims, latest, remaining, windows(request?.account)) : 'observed';
+  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, { ...input, request }, decision, latest.size, remaining, windows(request.account), roster.get(request.id)) : 'observed';
   const admitted = verdict === 'admit' || verdict === 'underuse';
-  const kept = grants.filter(grant => grant.row === task).map(({ row, ...grant }) => grant);
-  if (admitted) kept.push({ id: request.id, account: request.account, at: now, cut: { cursor: input.events.result.cursor, event: mark(history, input.events.result.cursor) } });
-  const shadow = { at: now, grants: kept, stop };
-  if (entries.length || !same(previous, shadow)) entries.push({ ...task, shadow });
-  return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, grants: kept };
+  const grants = kept.map(grantRecord);
+  if (admitted) {
+    const { events, cursor } = input.events.result, event = mark(events, cursor);
+    grants.push({ id: request.id, account: request.account, binding, intent: request, revision: decision.revision,
+      at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { cursor, ...(event && { event }) } });
+  }
+  const shadow = { at: now, grants, stop };
+  if (entries.length || (admitted || latest.size < occupied || stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)) entries.push({ ...task, shadow });
+  return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, grants };
 }
 export function landingEvidence(d, hull, base, tree) {
   if (hull?.verdict !== 'pass' || !treeMatches(hull.base, base, true) || !treeMatches(hull.candidate, tree, true) ||
@@ -432,19 +481,13 @@ function importBook(legacy, owner, registration, judgeAt) {
   });
   return { book: validateBook({ owner, revision: legacy.revision, rows }, owner, registration.tasks), held };
 }
+const headChanged = Symbol();
 const roles = new Map(Object.entries({
   lead: 'read write check expire act release', worker: 'read write act', reviewer: 'write',
   hook: 'expire stop', scheduler: 'check expire', replay: 'act judge', operator: 'hold release',
 }).map(([role, verbs]) => [role, verbs.split(' ')]));
-export function helm(host, credential) {
-  const { root, identity, lock } = structuredClone({ root: host.root, identity: host.identity, lock: host.lock });
-  const lockPath = join(root, 'helm.lock');
-  const disk = host.disk, { root: diskRoot, source } = disk ?? {};
-  const pinned = () => {
-    directory(root, identity);
-    requireThat(same(lock, fileIdentity(lstatSync(lockPath))), 'host lock replaced');
-  };
-  const owners = new Map([...host.owners].map(([key, { binding, offlineImport, ...record }]) =>
+function enrolled(entries) {
+  const owners = new Map([...entries].map(([key, { binding, offlineImport, ...record }]) =>
     [key, { ...structuredClone(record), binding, offlineImport }]));
   const projects = new Map();
   for (const [key, { aliases, cwd, cut, roster }] of owners) {
@@ -452,11 +495,28 @@ export function helm(host, credential) {
     requireThat(Array.isArray(owner) && owner.length === 2 && owner.every(text) &&
       aliases.has(cwd) && sha256(cut) && sha256(roster), 'invalid owner registration');
     for (const alias of aliases.values()) {
-      const directoryKey = JSON.stringify(alias), project = owner[0];
+      const directoryKey = JSON.stringify(alias), [project] = owner;
       requireThat(!projects.has(directoryKey) || projects.get(directoryKey) === project, 'ambiguous project registration');
       projects.set(directoryKey, project);
     }
   }
+  return owners;
+}
+export function helm(host, credential) {
+  const { root } = host, [identity, lock] = structuredClone([host.identity, host.lock]);
+  const lockPath = join(root, 'helm.lock');
+  const disk = host.disk, { root: diskRoot, source } = disk ?? {};
+  const pinned = () => {
+    directory(root, identity);
+    requireThat(same(lock, fileIdentity(lstatSync(lockPath))), 'host lock replaced');
+  };
+  const authority = host.reservations;
+  const sharedRoot = authority?.root === root && same([authority.identity, authority.lock], [identity, lock]);
+  const owners = enrolled(host.owners);
+  const current = () => {
+    const { owners, ...decision } = authority.current() ?? {};
+    if (owners instanceof Map) return { owners: enrolled(owners), decision: structuredClone(decision) };
+  };
   const edit = (verb, input, run, launch) => {
     const snapshot = structuredClone(input);
     directory(root, identity);
@@ -467,12 +527,19 @@ export function helm(host, credential) {
         : host.authenticate(credential)));
       launch?.timely();
       requireThat(roles.get(actor?.role)?.includes(verb) && text(actor.subject));
+      if (launch) {
+        const [id, request] = snapshot;
+        requireThat(id === actor.task && actor.observation === digest(request ?? null) && (!request || actor.role === 'lead'));
+      }
+      const head = launch && sharedRoot && current();
+      if (launch && !head) throw headChanged;
       const live = async () => {
         requireThat(same(actor, await host.authenticate(credential)));
         pinned();
       };
+
       const owner = scopeOf(actor).slice(0, 2), ownerKey = JSON.stringify(owner);
-      const registration = owners.get(ownerKey), task = registration?.tasks.get(actor.task);
+      const registration = (head?.owners ?? owners).get(ownerKey), task = registration?.tasks.get(actor.task);
       requireThat(scopeOf(actor).every(text) && text(task?.worker) && actor.worker === task.worker &&
         (actor.role !== 'lead' || actor.subject === actor.lead) &&
         (!['worker', 'hook'].includes(actor.role) || actor.subject === actor.worker));
@@ -481,10 +548,10 @@ export function helm(host, credential) {
       directory(cwd, registration.aliases.get(cwd));
       pinned();
       sync(root);
-      const { cut, roster, history } = registration, active = bootstrap(root, cut, roster);
+      const { cut, roster, history } = registration, active = !launch && bootstrap(root, cut, roster);
       const rosterAt = config => config === cut ? roster : history?.get(config);
       const judgeAt = config => config === cut ? active.judge : bootstrap(root, config, rosterAt(config)).judge;
-      const path = join(root, 'book-' + hash(ownerKey) + '.json');
+      const path = join(root, bookName(ownerKey));
       const publish = async next => {
         if (!launch) {
           await host.beforeWrite?.();
@@ -500,7 +567,7 @@ export function helm(host, credential) {
         requireThat(importHeld === (verb === 'stop'), importHeld ? 'legacy book held: judge binding changed' : undefined);
         if (!importHeld) await publish(book);
       }
-      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd, rosterAt, judgeAt, importHeld, ownerKey });
+      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, cwd, rosterAt, judgeAt, importHeld, ownerKey, head });
     }, launch?.signal);
   };
   async function launchCheck(id, request) {
@@ -512,41 +579,43 @@ export function helm(host, credential) {
       timely();
       request = structuredClone(request);
       const launch = { signal, elapsed, timely };
-      const inspect = run => edit('check', null, (_, book, actor, _live, { active: { policy }, ownerKey }) =>
-        run({ actor, book, policy, peers: peerBooks(root, owners, ownerKey) }), launch);
-      let observed;
-      const plan = ({ book, policy, peers }) => {
-        const entries = [];
-        const result = check(id, { ...observed, request, policy }, book, peers, entries);
-        return { entries, result };
-      };
-      const initial = await inspect(view => view);
-      const { actor } = initial;
-      timely();
-      requireThat(id === actor.task && actor.observation === digest(request ?? null) && (!request || actor.role === 'lead'));
-      if (!initial.book.rows.has(id)) return { reason: 'unknown-task' };
-      observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal));
-      timely();
-      const writing = plan(initial).entries.length;
-      if (writing) await host.beforeWrite?.(signal);
-      timely();
-      return inspect(async view => {
-        requireThat(same(actor, view.actor));
-        const { entries, result } = plan(view);
-        if (entries.length && !writing) throw closedWindow;
-        launch.verify = () => {
-          pinned();
-          const grant = result.reason === 'admit' && result;
-          const reason = grant && workspaceDisk(disk, diskRoot, source);
-          timely();
-          if (reason) throw reason;
-          return grant;
-        };
-        if (entries.length) await view.book.save(entries);
-        else timely();
-        return result;
-      });
+      const inspect = run => edit('check', [id, request], (_, book, actor, _live, { ownerKey, head }) =>
+        run({ actor, book, head, peers: peerBooks(root, head.owners, ownerKey) }), launch);
+      async function attempt() {
+        const initial = await inspect(view => view);
+        const early = check(request, initial);
+        if (early) return early;
+        const { actor, head } = initial, { decision } = head;
+        const { policy } = bootstrap(root, decision.cut, decision.roster);
+        const observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal, structuredClone(decision)));
+        const input = sha256(decision.revision) && observed?.revision === decision.revision && { ...observed, policy };
+        timely();
+        const proposed = [];
+        check(request, initial, proposed, input);
+        if (proposed.length) await host.beforeWrite?.(signal);
+        timely();
+        return inspect(async view => {
+          requireThat(same(actor, view.actor));
+          if (!same(head, view.head)) throw headChanged;
+          const entries = [], result = check(request, view, entries, input);
+          if (entries.length && !proposed.length) throw closedWindow;
+          launch.verify = () => {
+            pinned();
+            const grant = result.reason === 'admit' && result;
+            const reason = grant && workspaceDisk(disk, diskRoot, source);
+            if (!same(head, current())) throw headChanged;
+            timely();
+            if (reason) throw reason;
+            return grant;
+          };
+          if (entries.length) await view.book.save(entries);
+          else timely();
+          return result;
+        });
+      }
+      return attempt().catch(error => error === headChanged ? attempt() : Promise.reject(error));
     }, closedWindow).catch(reason => {
+      if (reason === headChanged) return undecided('unknown-policy');
       if (reason === closedWindow || reason === diskOverrun) return reason;
       throw reason;
     });
