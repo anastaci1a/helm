@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  closeSync, constants, fstatSync, fsync, lstatSync, openSync, readdirSync, readFile, readFileSync, realpathSync, renameSync, rmSync, writeFile,
+  closeSync, constants, fstatSync, fsync, lstatSync, mkdirSync, openSync, readdirSync, readFile, readFileSync, realpathSync, renameSync, rmSync, writeFile,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -759,7 +759,16 @@ export function helm(host, credential) {
         if (refusal) recordRefusal(view.task, entries);
         if (!result) {
           const { policy } = bootstrap(root, decision.cut, decision.roster);
-          const observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal, structuredClone(decision)));
+          const slot = join(root, 'observe.lock');
+          mkdirSync(slot, { recursive: true, mode: 0o700 });
+          const release = await locked(slot, inode(slot));
+          if (!release) throw closedWindow;
+          let observed;
+          try {
+            context.timely();
+            observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal, structuredClone(decision)));
+          } finally { release(); }
+          context.timely();
           const input = sha256(decision.revision) && observed?.revision === decision.revision && { ...observed, policy };
           result = check(request, view, entries, input);
           const admitted = result.reason === 'admit', pending = result.reason === 'existing-grant' && !result.grants[0].receipt;

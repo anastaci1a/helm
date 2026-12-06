@@ -9,6 +9,7 @@
 - Stop commits capture, HOLD and checked intent together. Import certifies original grants. Enrolled turns pin bootstrap, model and judge policy digests. Re-bootstrap keeps their archives.
 - Signed landing binds `expected`, `result` and declaration. Verify trees, Hull and `gate(result)`. Target moves require fresh approval. Close checks artifact hashes.
 - Synchronous `version()` orders authority, roster, policy and evidence. Reclaim staging at quiescence.
+- Keep the observe.lock directory stable per root. A pending roster observation holds it through provider settlement.
 - Coalesce refreshes. Revoke walks and clear samples under lock on cleanup and restart.
 - `submitOnce(binding, plan, condition, signal)` binds grant, digest and plan to durable keys. Fence authorization, intent, deadline and target.
 - Lookup null is absent, undefined unknown. Stop assigned generation. Allocator seals fenced, preserved release.

@@ -718,7 +718,7 @@ checkTest('sealed plan CHANGES writer and isolated dispatch', async () => {
 const held = [unknownDisk, 0], granted = ['admit', 1], refused = [overCap, 0];
 const diskTest = (name, prove) => { cases['H6 disk ' + name] = ({ f, t }) => prove(f, t); };
 const lockPath = f => f.host.root + '/helm.lock';
-const flock = (f, fd) => childProcess.spawnSync('flock', fd === undefined ? ['-n', lockPath(f), 'true'] :
+const flock = (f, fd, path = lockPath(f)) => childProcess.spawnSync('flock', fd === undefined ? ['-n', path, 'true'] :
   ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd ?? 'ignore'] }).status;
 async function withDiskLock(f, run, pending) {
   const file = pending?.fd === undefined ? await fs.promises.open(pending ?? lockPath(f)) : pending;
@@ -777,9 +777,11 @@ for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded
     timers.tick(500);
     return late.promise.then(() => value);
   };
-  host[hook] = hook === 'observe' ? async (_, __, signal) => {
+  host[hook] = hook === 'observe' ? async (_, __, signal, head) => {
+    const sample = { ...firstObservation, revision: head.revision };
+    if (calls++) return sample;
     deepEqual([flock(f), (await f.bind().read(taskId)).id], [0, taskId]);
-    return stall(firstObservation, signal);
+    return stall(sample, signal);
   } : hook === 'beforeWrite' ? signal => stall(undefined, signal) : (token, active) => {
     const value = auth(token);
     if (!calls++) return value;
@@ -789,9 +791,15 @@ for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded
   const start = Date.now();
   deepEqual([await launch(f), Date.now() - start, signal?.aborted], [held, 500, true]);
   equal(flock(f), 0);
+  if (hook === 'observe') {
+    deepEqual([await launch(f, nextRequest), calls], [held, 1]);
+    equal(flock(f, undefined, host.root + '/observe.lock'), 1);
+    deepEqual(await launch(await approvedFixture(shadowTask.declaration)), granted);
+  }
   late.resolve();
   await drain();
   equal(grants(f), 0);
+  if (hook === 'observe') deepEqual([await launch(f, nextRequest), calls, f.row.shadow.grants[0].id], [granted, 2, nextRequest.id]);
 });
 
 diskTest('invalid calls and rotation', async (f, t) => {
