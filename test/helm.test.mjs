@@ -205,23 +205,22 @@ const traces = {
   'N1, LIVE-RS: SR-1 runs price starts in any order': [reserve,
     [poll([running('a', 109)], a1, sr), 'observed'],
     [poll(stopped, sr, a1, ['a', 'run_ended', 125]), observed(15)], [poll(runA, a1, sr, sr), noClock], [poll([running('a')], sr), noClock]],
-  'snapshot freshness and time types are strict': [{ fresh: 'true' }, { current: 'true' }, { observed_at: '130' }]
-    .map(snapshot => [emptyAt({ snapshot }, 130), unknownClock]),
-  'history and sessions need arrays': refusesClock(emptyAt({ page: { events: {} } }, 130), observe(130, {})),
+  'clock rejects incomplete input': refusesClock(observe(130, {}), emptyAt({ page: { events: {} } }, 130), edit(emptyAt(), i => delete i.state.result.sessions),
+    ...['fresh', 'current'].map(key => edit(emptyAt(), i => delete i.state.result.snapshot[key])),
+    ...['events', 'cursor'].map(key => edit(emptyAt(), i => delete i.events.result[key])),
+    ...[{ fresh: 'true' }, { current: 'true' }, { observed_at: '130' }].map(snapshot => emptyAt({ snapshot }, 130))),
   'retained page boundaries': [...refusesClock(...[{ seq: 4 }, { seq: 6 }, null].map(oldest => retained({ oldest })),
     observe(130, [], [prefixEvent], { first: '5', page: { cursor: '05' } }),
     ...[0, '1'].map(cursor => activeAt(130, { page: { cursor } })),
     ...[1, '2'].map(seq => edit(
       poll(runA, a1, ['a', 'idle', 115], ['a', 'idle', 120]), i => { i.events.result.events[1].seq = seq; }))),
     [cutAt({ oldest: null }), observed(0)]],
-  'a tracked event identifies its provider': [reserve, ...[undefined, 'other'].map(provider =>
+  'a tracked event identifies its provider': [reserve, ...[undefined, 'other', ['claude']].map(provider =>
     [edit(activeAt(130), i => { i.events.result.events[0].provider = provider; }), unknownClock])],
   'a start needs a source': [reserve, ...refusesClock(startWith({}), poll(runA, a1, ['a', 'session_started', 120]))],
   'resume opens a run': [reserve, [startWith({ source: 'resume' }), observed(10)]],
-  'an end needs a reason': [reserve, ...refusesClock(endWith(), endWith(undefined, runA))],
-  'any stated reason closes a run': [reserve, ...['logout', 'other'].map(reason => [endWith(reason), observed(10)])],
-  'a blank end reason leaves the clock unknown': [reserve, [endWith(' \t'), unknownClock], [endWith('other'), observed(10)]],
-  'clear keeps the run open': [reserve, [endWith('clear', runA), observed(20)]],
+  'end reasons govern closure': [reserve, ...refusesClock(endWith(), endWith(undefined, runA), endWith(1), endWith(' \t')),
+    ...['other', 'logout'].map(reason => [endWith(reason), observed(10)]), [endWith('clear', runA), observed(20)]],
   'current observations price and future observations refuse': [reserve, [delayed(130), { spent: 10 }], [delayed(161), noClock]],
   'SR-1 and hook boundaries price one run and require its cut': [
     [emptyAt({ patch: { cycle_started_at: 0 } }, 0), 'admit', req],
