@@ -1574,5 +1574,15 @@ for (const [parent, outcome] of [[taskId], [otherId], [taskId, 'scope'], [taskId
     }
     equal(await owner(), lead.lead);
   }
-  await f.write(f.rev, { ...await read(promiseId), state: 'closed' });
+  const defect = await read(promiseId), closed = { ...defect, state: 'closed', artifact };
+  await f.write(f.rev, defect, worker);
+  await denied(f.write(f.rev, { ...defect, type: 'task' }, worker));
+  await denied(f.write(f.rev, closed));
+  await f.write(f.rev, { ...approval, declaration: task.declaration, defect: promiseId, artifact });
+  await denied(f.write(f.rev, closed, worker));
+  const revision = f.rev;
+  await f.write(revision, closed);
+  await rejects(f.write(revision, { ...defect, type: 'task' }), /revision conflict/);
+  await denied(f.write(f.rev, { ...closed, artifact: undefined }, worker));
+  deepEqual([f.rev, (await read(promiseId)).state, (await read(promiseId)).artifact], [revision + 1, 'closed', artifact]);
 });
