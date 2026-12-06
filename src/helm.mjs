@@ -169,7 +169,19 @@ const checksPassed = (gate, sha, checks) => Boolean(sha && gate?.sha === sha &&
   valid({ passed: Array.isArray }, gate) && Array.isArray(checks) && checks.length && checks.every(check => gate.passed.includes(check)));
 const approved = (task, decision) => decision?.kind === 'decision' && decision.parent === task.id && text(decision.approver) &&
   decision.state === 'approved' && same(decision.declaration, task.declaration);
-function admission(task, rows, { now, pricedAt = now, request: { account, scope }, source, policy, queueEligible }, head,
+const planUnavailable = Symbol('plan-evidence');
+function planMatches(plan, actor, brief, scope) {
+  if (plan === null) return true;
+  const { seal, rulings, head } = plan ?? {};
+  if (!text(head?.writer) || !sha256(head.position) || !text(brief) ||
+      !Array.isArray(seal) || seal[0] !== 'plan' || !sha256(seal[4]) || !Array.isArray(rulings)) return false;
+  const positions = Array.from(rulings, ruling => ruling?.[1] === actor.lead && ruling[0]);
+  const verdict = positions.length ? ['CHANGES', positions.map((_, i) => [seal[4], i])] : ['APPROVE'];
+  return positions.every(sha256) && new Set(positions).size === positions.length &&
+    same(seal.slice(5), verdict) &&
+    scope === digest([scopeOf(actor), hash(brief), seal, positions]);
+}
+function admission(task, rows, { now, pricedAt = now, request: { account, scope, brief }, actor, source, policy, queueEligible }, head,
   occupied, remaining, windows, session) {
   const { declaration } = task;
   if (!may(task, ['declared', 'running'])) return 'held';
@@ -177,6 +189,7 @@ function admission(task, rows, { now, pricedAt = now, request: { account, scope 
   if (declaration.tree !== undefined && (!declaration.target || source?.target !== declaration.target ||
       source.hull?.verdict !== 'pass' || !treeMatches(source.hull.candidate, declaration.tree) ||
       !treeMatches(source.hull.base, source.target) || !checksPassed(source.gate, declaration.sha, declaration.checks))) return 'evidence';
+  if (!planMatches(source?.plan, actor, brief, scope)) return planUnavailable.description;
   const { operator, revert, coverage, queued } = head;
   if (occupied >= policy.slots || remaining <= 0 || session && session.availability !== 'stopped' ||
       occupied >= 6 && (revert?.at >= operator || queued && queueEligible !== true || occupied > 6 && coverage === 'lost'))
@@ -211,22 +224,26 @@ function admission(task, rows, { now, pricedAt = now, request: { account, scope 
 }
 const undecided = (reason, { stop = null, grants = [] } = {}) => ({ reason, spent: null, stop, grants });
 const grantRecord = ({ row, ...grant }) => grant;
+const replayGrant = grant => ({ reason: 'existing-grant', grants: [grantRecord(grant)] });
+const dispatchRefused = reason => ({ reason, grants: [] });
 function check(request, { book, peers, actor, head: { decision } }, entries, input) {
   const { rows, records, stageOnce } = book, task = rows.get(actor.task);
   if (!task) return { reason: 'unknown-task' };
   const previous = task.shadow ?? {};
-  const hold = reason => undecided(reason, previous);
+  const hold = reason => undecided(reason, request ? { stop: previous.stop } : previous);
   if (!peers) return hold('unknown-clock');
   const bindings = bookGrants([...records, ...peers]), ids = Map.groupBy(bindings, grant => grant.id);
-  let binding;
+  let binding, retry;
   if (request) {
     if (!text(request.id) || !/^[a-z0-9][\w-]*$/i.test(request.id) || !recoverable(request))
       return hold('reservation');
     binding = digest([scopeOf(actor), task.declaration, request], canonical);
-    const matches = ids.get(request.id), grant = matches?.[0];
-    if (grant) return matches.length === 1 && grant.row === task && grant.binding === binding
-      ? { reason: 'existing-grant', grants: [grantRecord(grant)] }
-      : { reason: 'reservation', grants: [] };
+    const matches = ids.get(request.id);
+    if (matches) {
+      [retry] = matches;
+      if (matches.length !== 1 || retry.row !== task || retry.binding !== binding) return dispatchRefused('reservation');
+      if (retry.receipt) return replayGrant(retry);
+    }
     if ([...ids].some(([id, grants]) => !text(id) || grants.length > 1)) return hold('unknown-clock');
     if (!valid({ operator: integer, revert: value => value === null || valid({ at: integer }, value),
       coverage: value => ['healthy', 'lost'].includes(value), queued: value => typeof value === 'boolean' }, decision))
@@ -261,6 +278,9 @@ function check(request, { book, peers, actor, head: { decision } }, entries, inp
   const own = kept.filter(grant => latest.get(grant.id) === grant);
   const depleted = own.some(grant => [...windows(grant.account).values()].some(exhausted));
   const stop = previous.stop ?? (spent >= 2 * size ? 'twice-size' : depleted ? 'exhausted' : null);
+  const verdict = request && !retry?.receipt ? stop ? 'stop-pending' : admission(task, rows, { ...input, request, actor }, decision,
+    latest.size - (retry ? 1 : 0), remaining, windows(request.account), roster.get(request.id)) : 'observed';
+  const admitted = verdict === 'admit' || verdict === 'underuse', fresh = admitted && !retry;
   for (const { id, account } of own) {
     const at = openRun(runs.get(id))?.idle, session = roster.get(id);
     if (session?.activity !== 'idle' || !['idle', 'turn_ended'].includes(session.live_activity?.state) || !may(task, ['running']) ||
@@ -268,17 +288,17 @@ function check(request, { book, peers, actor, head: { decision } }, entries, inp
         [...windows(account).values()].some(window => !window || exhausted(window))) continue;
     stageOnce(entries, incident(task, ['stall', id, at], { reason: 'stall', session: id, at }));
   }
-  const verdict = request ? stop ? 'stop-pending' : admission(task, rows, { ...input, request }, decision, latest.size, remaining, windows(request.account), roster.get(request.id)) : 'observed';
-  const admitted = verdict === 'admit' || verdict === 'underuse';
   const grants = kept.map(grantRecord);
-  if (admitted) {
+  if (fresh) {
     const { events, cursor } = input.events.result, event = mark(events, cursor);
     grants.push({ id: request.id, account: request.account, binding, intent: request, revision: decision.revision,
       at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { cursor, ...(event && { event }) } });
   }
   const shadow = { at: now, grants, stop };
-  if (entries.length || (admitted || latest.size < occupied || stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)) entries.push({ ...task, shadow });
-  return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, grants };
+  if (entries.length || (fresh || latest.size < occupied || stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)) entries.push({ ...task, shadow });
+  if (retry) return admitted || retry.receipt ? replayGrant(retry) : dispatchRefused(verdict);
+  return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop,
+    grants: request ? fresh ? grants.slice(-1) : [] : grants };
 }
 export function landingEvidence(d, hull, base, tree) {
   if (hull?.verdict !== 'pass' || !treeMatches(hull.base, base, true) || !treeMatches(hull.candidate, tree, true) ||
@@ -599,16 +619,23 @@ export function helm(host, credential) {
           if (!same(head, view.head)) throw headChanged;
           const entries = [], result = check(request, view, entries, input);
           if (entries.length && !proposed.length) throw closedWindow;
+          const admitted = result.reason === 'admit', retry = result.reason === 'existing-grant' && !result.grants[0].receipt;
+          const plan = (admitted || retry) && input.source.plan;
           launch.verify = () => {
             pinned();
-            const grant = result.reason === 'admit' && result;
-            const reason = grant && workspaceDisk(disk, diskRoot, source);
+            const reason = (admitted || plan) && workspaceDisk(disk, diskRoot, source);
             if (!same(head, current())) throw headChanged;
+            if (plan) {
+              let position;
+              try { position = authority.planHead(); } catch {}
+              if (!same(position, plan.head)) throw planUnavailable;
+            }
             timely();
             if (reason) throw reason;
-            return grant;
+            return admitted && result;
           };
           if (entries.length) await view.book.save(entries);
+          else if (retry) launch.verify();
           else timely();
           return result;
         });
@@ -616,7 +643,7 @@ export function helm(host, credential) {
       return attempt().catch(error => error === headChanged ? attempt() : Promise.reject(error));
     }, closedWindow).catch(reason => {
       if (reason === headChanged) return undecided('unknown-policy');
-      if (reason === closedWindow || reason === diskOverrun) return reason;
+      if (reason === closedWindow || reason === diskOverrun || reason === planUnavailable) return reason;
       throw reason;
     });
     if (result === closedWindow) setImmediate(async () => {

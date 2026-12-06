@@ -100,7 +100,7 @@ const accounts = fromEntries(accountIds.map(id => [id, ['seven_day']]));
 const shadowTask = { ...task, state: 'running', declaration: { ...task.declaration, sha: 'source', tree: 'candidate', target: 'base',
   checks: ['unit'], accounts, size: 100, rateReview: { id: 'bound', rate: 360 } } };
 const approvalId = 'decision:approval', approval = { id: approvalId, kind: 'decision', parent: taskId, state: 'approved', declaration: shadowTask.declaration };
-const source = { approval: approvalId, target: 'base', hull: { verdict: 'pass', base: { tree: 'base' }, candidate: { tree: 'candidate' } },
+const source = { plan: null, approval: approvalId, target: 'base', hull: { verdict: 'pass', base: { tree: 'base' }, candidate: { tree: 'candidate' } },
   gate: { sha: 'source', passed: ['unit'] } };
 const running = (id, active_since, account_id = account, activity = 'busy') => ({ id, account_id, active_since, activity, availability: 'running',
   live_activity: { state: activity === 'idle' ? 'turn_ended' : 'working' } });
@@ -452,6 +452,7 @@ const enrolledFixture = async (rows, revision) => {
   await f.enroll(rows, revision);
   return f;
 };
+const approvedFixture = declaration => enrolledFixture([{ ...shadowTask, declaration }, { ...approval, declaration }]);
 function mockClock(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   mock.method(performance, 'now', Date.now);
@@ -460,32 +461,109 @@ function mockClock(t) {
 }
 const ask = (f, request = req) => f.check(firstObservation, request);
 const launch = async (f, request) => [(await ask(f, request)).reason, grants(f)];
+const planHead = position => ({ writer: 'protected LEAD', position });
+const review = hash('review'), findings = [[review, 0], [review, 1]];
+const changesSeal = ['plan', 'D', artifact, 'R', review, 'CHANGES', findings];
+const rulings = findings.map((_, i) => [sha(i), lead.subject]);
+const changesPlan = { seal: changesSeal, head: planHead(artifact), rulings };
+async function planFixture(plan, { brief = 'build brief', id = taskId, scope } = {}) {
+  const { seal, rulings } = plan ?? changesPlan;
+  scope ??= sha([[...ownerPair(lead), id], hash(brief), seal, rulings.map(([position]) => position)]);
+  const f = await approvedFixture({ ...shadowTask.declaration, scope });
+  f.host.reservations.planHead = () => changesPlan.head;
+  const request = { ...req, brief, scope }, input = { ...firstObservation, source: { ...source, plan } };
+  const check = (dispatch = request) => f.check(input, dispatch);
+  const denied = async (count = 0, dispatch) => {
+    const { reason, grants: response = [] } = await check(dispatch);
+    deepEqual([reason, response, grants(f)], ['plan-evidence', [], count]);
+  };
+  return { f, request, check, denied };
+}
+const revisedFinding = finding => ({ seal: changesSeal.with(6, findings.with(1, finding)) });
+for (const [name, patch] of [
+  ['unavailable seal'], ['empty coverage', { rulings: [] }], ['partial', { rulings: rulings.slice(0, 1) }],
+  ['duplicate', { rulings: rulings.with(1, rulings[0]) }],
+  ['review digest', revisedFinding([artifact, 1])], ['finding ordinal', revisedFinding([review, 2])],
+  ['ruling author', { rulings: rulings.with(1, rulings[1].with(1, 'reviewer')) }],
+]) checkTest('sealed plan ' + name, async () => {
+  const { denied } = await planFixture(patch && { ...changesPlan, ...patch });
+  await denied();
+});
+checkTest('sealed plan task', async () => {
+  const { denied } = await planFixture(changesPlan, { id: otherId });
+  await denied();
+});
+const historicalPath = process.env.HELM_PLAN_RECEIPT;
+if (historicalPath) checkTest('sealed plan historical APPROVE', async () => {
+  const historical = parse(readFileSync(historicalPath));
+  const { f, check } = await planFixture({ ...changesPlan, seal: historical.seal, rulings: [] },
+    { brief: readFileSync(historical.brief, 'utf8') });
+  deepEqual([(await check()).reason, hash(f.row.shadow.grants[0].intent.brief)], ['admit', historical.digest]);
+});
+checkTest('sealed plan CHANGES writer and isolated dispatch', async () => {
+  const plan = { ...changesPlan }, { f, request, check, denied } = await planFixture(plan);
+  const pending = { ...request, id: 'legacy' };
+  deepEqual(await launch(f, pending), granted);
+  await denied(1, { ...request, brief: request.brief + '\n' });
+  f.host.reservations.planHead = () => { throw Error('head lost'); };
+  await denied(1);
+  const trace = [];
+  let file, writer, identity = 'reviewer';
+  f.host.reservations.planHead = () => {
+    equal(flock(f), 1);
+    trace.push('head');
+    return { ...plan.head, writer: identity };
+  };
+  const replaceRuling = () => Object.assign(plan, { head: planHead(sha('HOLD')), rulings: [] });
+  f.host.cut = (_, step) => {
+    trace.push(step);
+    if (!file || step !== 'file-sync') return;
+    equal(flock(f, file.fd), 1);
+    writer = withDiskLock(f, () => { equal(grants(f), 2); replaceRuling(); }, file);
+  };
+  const saved = f.bytes;
+  await denied(1, pending);
+  identity = plan.head.writer;
+  deepEqual([(await check(pending)).reason, trace.splice(0), f.bytes], [replayed, ['head', 'head'], saved]);
+  f.host.beforeWrite = () => withDiskLock(f, replaceRuling);
+  await denied(1);
+  delete f.host.beforeWrite;
+  await withDiskLock(f, () => Object.assign(plan, { head: planHead(sha('unrelated')), rulings }));
+  trace.length = 0;
+  file = await fs.promises.open(lockPath(f));
+  const result = await check();
+  await writer;
+  deepEqual([trace, result.reason, result.grants.map(({ id }) => id), f.row.shadow.grants.map(({ id }) => id)],
+    [order.toSpliced(2, 0, 'head'), 'admit', [request.id], ['legacy', request.id]]);
+  for (const id of [request.id, 'next']) await denied(2, { ...request, id });
+});
 const held = [unknownDisk, 0], granted = ['admit', 1], refused = [overCap, 0];
 const diskTest = (name, prove) => { cases['H6 disk ' + name] = ({ f, t }) => prove(f, t); };
-const flock = (f, fd) => childProcess.spawnSync('flock', fd === undefined ? ['-n', f.host.root + '/helm.lock', 'true'] :
+const lockPath = f => f.host.root + '/helm.lock';
+const flock = (f, fd) => childProcess.spawnSync('flock', fd === undefined ? ['-n', lockPath(f), 'true'] :
   ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd ?? 'ignore'] }).status;
-async function withDiskLock(f, run) {
-  const file = await fs.promises.open(f.host.root + '/helm.lock');
-  const timer = setTimeout(() => void file.close(), 800);
+async function withDiskLock(f, run, pending) {
+  const file = pending ?? await fs.promises.open(lockPath(f));
+  const { fd } = file, timer = setTimeout(() => void file.close(), 800);
   try {
-    equal(flock(f, file.fd), 0);
+    equal(pending ? await new Promise(resolve => childProcess.spawn('flock', ['3'],
+      { stdio: ['ignore', 'ignore', 'ignore', fd] }).once('exit', resolve)) : flock(f, fd), 0);
     return await run();
   } finally { clearTimeout(timer); await file.close(); }
 }
 
 diskTest('cleanup and refill', async f => {
-  const { slot } = f;
+  const { slot, host } = f;
   slot.sample.bytes = high;
   deepEqual(await launch(f), refused);
   await withDiskLock(f, () => { slot.sample = null; });
   deepEqual(await Promise.all([launch(f), launch(f)]), [held, held]);
+  slot.sample = diskSample;
+  host.beforeWrite = () => withDiskLock(f, () => { slot.sample = null; });
+  deepEqual(await launch(f), held);
+  delete host.beforeWrite;
   slot.sample = { ...diskSample, bytes: low };
   deepEqual(await launch(f), granted);
-});
-
-diskTest('cleanup during beforeWrite', async f => {
-  f.host.beforeWrite = () => withDiskLock(f, () => { f.slot.sample = null; });
-  deepEqual(await launch(f), held);
 });
 
 diskTest('adapter faults', async f => {
@@ -507,8 +585,7 @@ for (const sample of [null, diskSample]) diskTest('contended ' + Boolean(sample)
     deepEqual(await launch(f), held);
     equal(performance.now() - start <= 500, true);
   });
-  const lock = flock(f);
-  equal(lock, 0, 'retry lock probe after releasing the holder');
+  equal(flock(f), 0, 'retry lock probe after releasing the holder');
   f.slot.sample = diskSample;
   if (sample) mockClock(t);
   deepEqual(await launch(f), granted);
@@ -539,7 +616,7 @@ for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded
 
 const otherId = 'task:other', otherTask = { ...shadowTask, id: otherId }, foreign = { ...approval, parent: otherId }, onOther = { task: otherId };
 checkTest('same-task approval required to admit', async t => {
-  const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
+  const original = await enrolledFixture([shadowTask, otherTask]), f = fixture();
   deepEqual([await original.write(1, foreign).catch(error => error.message), await original.write(1, foreign, onOther)],
     ['scope unavailable', 2]);
   const certified = original.book;
@@ -547,13 +624,13 @@ checkTest('same-task approval required to admit', async t => {
   deepEqual(f.book, certified);
   const b = f.bind(onOther), signed = { ...foreign, revision: 2, approver: lead.subject };
   deepEqual([await b.read(approvalId), await f.bind().read(approvalId)], [signed, undefined]);
-  const native = f.host.native = t.mock.fn(), result = await f.check(firstObservation, req);
+  const native = f.host.native = t.mock.fn(), result = await ask(f);
   deepEqual([result.reason, result.grants, native.mock.callCount()], ['scope', [], 0]);
   deepEqual(await b.read(approvalId), signed);
 });
 test('legacy import refuses an orphan and uncertified evidence before publication', async () => {
   for (const row of [foreign, { ...question, parent: otherId }, approval]) {
-    const f = fixture([shadowTask]);
+    const f = fixture();
     await rejects(f.enroll([shadowTask, row], 1, lead, child => ({ ...lead, task: child.parent ?? taskId })),
       /unverified legacy owner|unverified legacy approval/);
     throws(f.read, { code: 'ENOENT' });
@@ -972,12 +1049,12 @@ checkTest('roster, run and event order agree', async () => {
   deepEqual((await check(input)).spent, null);
 });
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
-async function unchanged(f, run, expected) {
+async function unchanged(f, run, expected, label) {
   const before = f.bytes, result = await run(), after = f.bytes;
   if (after !== before) writeFileSync(f.path, before);
-  deepEqual([result, after], [expected, before]);
+  deepEqual([result, after], [expected, before], label);
 }
-checkTest('current cap', async t => {
+checkTest('current cap', async () => {
   const f = await pair(shadowTask), path = f.bookPath(peer), book = f.read(path), [row] = book.rows;
   const before = f.bytes, high = emptyAt({ slots: 8 });
   const ask = async (input, launch = req) => (await checkClock(f, input, launch)).reason;
@@ -987,14 +1064,11 @@ checkTest('current cap', async t => {
     put(path, book);
   };
   seed(1);
-  await t.test('numeric legacy RID', async () => {
-    equal((await f.check(observe(90), null, peer)).spent, 0);
-    equal(await ask(high, request('1')), noClock);
-    deepEqual(f.read(path), book);
-  });
+  deepEqual([(await f.check(observe(90), null, peer)).spent, await ask(high, request('1')), f.read(path)],
+    [0, noClock, book], 'numeric legacy RID');
   seed('z');
-  await t.test('peer occupancy', async () => deepEqual(
-    [await ask(high, request('z')), await ask(emptyAt({ slots: 1 })), await ask(high, request('1'))], [reserved, reserved, 'admit']));
+  deepEqual([await ask(high, request('z')), await ask(emptyAt({ slots: 1 })), await ask(high, request('1'))],
+    [reserved, reserved, 'admit'], 'peer occupancy');
   const fill = count => seed(...Array.from({ length: count }, (_, i) => 'z' + i));
   const revert = { at: 1 }, queued = { queued: true };
   for (const [restriction, expected = 'admit', count = 6, queueEligible] of [
@@ -1002,19 +1076,16 @@ checkTest('current cap', async t => {
     ...[0, 1].map(operator => [{ operator, revert }, reserved]),
     [{ coverage: 'lost' }], [{ coverage: 'lost' }, reserved, 7],
     [{ queued: undefined }, unknownPolicy], [queued, reserved], [queued, 'admit', 6, true],
-  ]) await t.test(stringify([restriction, count, queueEligible]), async () => {
+  ]) {
     fill(count);
-    equal(await ask({ ...high, restriction, queueEligible }), expected);
-  });
-  await t.test('coverage recovers at seven', async () => {
-    fill(7);
-    equal(await ask({ ...high, restriction: { coverage: 'unknown' } }), unknownPolicy);
-    equal(await ask(emptyAt({ slots: 8 }, 190)), 'admit');
-    deepEqual(f.read(path), book);
-  });
+    equal(await ask({ ...high, restriction, queueEligible }), expected, stringify([restriction, count, queueEligible]));
+  }
+  fill(7);
+  deepEqual([await ask({ ...high, restriction: { coverage: 'unknown' } }), await ask(emptyAt({ slots: 8 }, 190)), f.read(path)],
+    [unknownPolicy, 'admit', book], 'coverage recovers at seven');
   const lower = () => f.setHead({ ...high.policy, slots: 6 });
   fill(6);
-  const over = (name, run) => t.test(name, () => unchanged(f, async () => (await run()).reason, reserved));
+  const over = (name, run) => unchanged(f, async () => (await run()).reason, reserved, name);
   const stale = f.prepare(high, req);
   lower();
   await over('cap first', stale);
@@ -1039,18 +1110,19 @@ checkTest('last slot and retry', async t => {
   delete f.host.beforeWrite;
   const winner = await f.prepare(input, req)(), retry = await original(), refused = await otherRun();
   const replay = { reason: replayed, grants: winner.grants };
-  await t.test('shared root', () => {
-    deepEqual([winner.reason, refused.reason, retry, f.row.shadow.grants, f.read(f.bookPath(peer)).rows[0].shadow],
-      ['admit', reserved, replay, winner.grants, undefined]);
-  });
-  await t.test('split root', async () => {
-    const split = await pair(shadowTask);
-    equal((await split.prepare(input, other, peer, f.host.reservations)()).reason, unknownPolicy);
-  });
+  deepEqual([winner.reason, refused.reason, retry, f.row.shadow.grants, f.read(f.bookPath(peer)).rows[0].shadow],
+    ['admit', reserved, replay, winner.grants, undefined], 'shared root');
+  const split = await pair(shadowTask);
+  equal((await split.prepare(input, other, peer, f.host.reservations)()).reason, unknownPolicy, 'split root');
   await recovery(t, f, () => f.prepare(input, req)(), { old, next: f.bytes, result: winner, replay });
 });
 const dispositionAt = (input, grant, proof) => ({ ...input, dispositions: new Map([[grant.id, { binding: grant.binding, ...proof }]]) });
-checkTest('spare capacity replay', async t => {
+checkTest('sealed plan generic retry', async () => {
+  const { f, request, denied } = await planFixture(changesPlan, { scope: req.scope });
+  deepEqual(await launch(f, request), granted);
+  await denied(1);
+});
+checkTest('spare capacity replay and first settlement', async () => {
   const f = await pair(shadowTask), path = f.bookPath(peer), other = readFileSync(path);
   const intent = { ...req, brief: 'original', launch: [] }, fresh = { id: 'fresh' }, slots = { slots: 2 };
   const opening = observe(100, [], [prefixEvent], slots);
@@ -1058,15 +1130,11 @@ checkTest('spare capacity replay', async t => {
   const ask = (input, change, actor) => f.check(input, { ...intent, ...change }, actor);
   const twins = async (input, stage) => {
     const saved = f.bytes;
-    await t.test(stage + ' foreign retry', async () => {
-      const { reason, grants } = await ask(input, {}, peer);
-      deepEqual([reason, grants, f.bytes, readFileSync(path)], [reserved, [], saved, other]);
-    });
+    const { reason, grants } = await ask(input, {}, peer);
+    deepEqual([reason, grants, f.bytes, readFileSync(path)], [reserved, [], saved, other], stage + ' foreign retry');
     writeFileSync(path, other);
-    await t.test(stage + ' fresh ID', async () => {
-      equal((await ask(input, fresh, peer)).reason, 'admit');
-      deepEqual([f.bytes, f.read(path).rows[0].shadow.grants[0].id], [saved, 'fresh']);
-    });
+    deepEqual([(await ask(input, fresh, peer)).reason, f.bytes, f.read(path).rows[0].shadow.grants[0].id],
+      ['admit', saved, 'fresh'], stage + ' fresh ID');
     writeFileSync(path, other);
   };
   await twins(opening, 'active');
@@ -1078,20 +1146,18 @@ checkTest('spare capacity replay', async t => {
   for (const [name, reading, reason] of [
     ...[mixed, mixed.toReversed()].map(sessions => ['ambiguous roster', snapshot(sessions), noClock]),
     ...[undefined, 'invalid'].map(revision => ['unvalidated revision', { ...input, restriction: { revision } }, unknownPolicy]),
-  ]) await t.test(name, () => unchanged(f,
-    async () => (await f.check(dispositionAt(reading, grant, terminal))).reason, reason));
+  ]) await unchanged(f, async () => (await f.check(dispositionAt(reading, grant, terminal))).reason, reason, name);
   const settled = { ...grant, spent: 35, receipt: { binding: grant.binding, ...terminal } };
-  await t.test('settlement retains 35 seconds', async () => {
-    deepEqual((await f.check(dispositionAt(input, grant, terminal))).grants, [settled]);
-    for (const through_seq of [1, 4]) equal((await f.check(observe(140, stopped,
-      journal.slice(through_seq), { first: through_seq + 1, cut: { dropped: { through_seq } } }))).spent, 35);
-  });
-  const { grants: [, pending] } = await f.check(input, nextRequest);
+  deepEqual(await ask(dispositionAt(input, grant, terminal)), { reason: replayed, grants: [settled] });
+  deepEqual(f.row.shadow.grants, [settled]);
+  for (const through_seq of [1, 4]) equal((await f.check(observe(140, stopped,
+    journal.slice(through_seq), { first: through_seq + 1, cut: { dropped: { through_seq } } }))).spent, 35);
+  const { grants: [pending] } = await f.check(input, nextRequest);
   for (const change of [null, { brief: 'changed' }, { account: codex }, { launch: ['changed'] }])
-    await t.test(stringify(change), () => unchanged(f, async () => {
+    await unchanged(f, async () => {
       const { reason, grants } = await ask(input, change);
       return [reason, grants];
-    }, change ? [reserved, []] : [replayed, [settled]]));
+    }, change ? [reserved, []] : [replayed, [settled]], stringify(change));
   await twins(input, 'settled');
   await f.write(f.rev, { ...shadowTask, state: 'dropped' });
   input.policy.slots = 1;
@@ -1102,7 +1168,7 @@ checkTest('spare capacity replay', async t => {
   equal((await f.check(input, nextRequest)).grants[0].receipt.fenced, true);
 });
 checkTest('missing, unregistered or corrupt peer books hold', async () => {
-  const f = await pair(), reason = async () => (await f.check(firstObservation, nextRequest)).reason;
+  const f = await pair(), reason = async () => (await ask(f, nextRequest)).reason;
   f.offline([], 0, peer);
   deepEqual(await reason(), noClock);
   await f.enroll([], 0, peer);
@@ -1182,21 +1248,19 @@ test('protected acts bind result type, pending plans and replay', async () => {
 checkTest('declared tree, pricing time, usage, horizon and pacing schema', async () => {
   const { tree: _, ...base } = shadowTask.declaration;
   for (const [patch, expected] of [[{ tree: null }, 'evidence'], [{}, 'admit'], [{ size: '1' }, 'unknown-size']]) {
-    const declaration = { ...base, ...patch };
-    const f = await enrolledFixture([{ ...shadowTask, declaration }]);
-    await f.write(1, { ...approval, declaration });
-    equal((await f.check({ ...firstObservation, source: { approval: approvalId } }, req)).reason, expected);
+    const f = await approvedFixture({ ...base, ...patch });
+    equal((await f.check({ ...firstObservation, source: { approval: approvalId, plan: null } }, req)).reason, expected);
   }
-  const g = await pair();
-  for (const pricing of [{ gross: -1 }, { gross: null }, ...[[1], [1, null], weeklyEdges.slice(1),
-    weeklyEdges.with(0, 9001), weeklyEdges.with(0, 7500.5), weeklyEdges.with(2, 0), weeklyEdges.with(3, null),
-    weeklyEdges.with(4, '0'), [...weeklyEdges, 0]].map(edges => ({ edges }))])
-    await rejects(g.check(emptyAt({ pricing })), invalidPolicy);
-  equal((await g.check(emptyAt({ pricing: { edges: weeklyEdges } }), request('weekly'))).reason, 'admit');
+  const { check } = await pair();
+  const edges = [[1], [1, null], weeklyEdges.slice(1),
+    ...[[0, 9001], [0, 7500.5], [2, 0], [3, null], [4, '0']].map(([index, value]) => weeklyEdges.with(index, value)), [...weeklyEdges, 0]];
+  for (const pricing of [{ gross: -1 }, { gross: null }, ...edges.map(edges => ({ edges }))])
+    await rejects(check(emptyAt({ pricing })), invalidPolicy);
+  equal((await check(emptyAt({ pricing: { edges: weeklyEdges } }), request('weekly'))).reason, 'admit');
   for (const [input, expected, id] of [[{ ...firstObservation, pricedAt: 101 }, unknownPolicy], [{ ...firstObservation, pricedAt: 99 }, 'admit', 'd'],
     [emptyAt({ used: 10, pricing: { gross: 20 } }), 'pacing'], [emptyAt({ pricing: { gross: 18 } }, 9950), 'admit'],
     ...[10000, 10001].map(now => [emptyAt(undefined, now), unknownPolicy, 'c'])])
-    equal((await g.check(input, request(id))).reason, expected);
+    equal((await check(input, request(id))).reason, expected);
 });
 test('a reviewer signature promotes a ready task to reviewed', async () => {
   const f = await enrolledFixture([{ ...task, state: 'ready' }]);
