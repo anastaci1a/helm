@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs, { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delay, setImmediate as drain } from 'node:timers/promises';
 import { after, test as nodeTest } from 'node:test';
 import { helm, landingEvidence } from '../src/helm.mjs';
 const test = (name, run) => nodeTest(name, { timeout: 120_000 }, run);
@@ -244,17 +244,40 @@ for (const [band, edges, rows, pricing] of [
 ]) for (const [used, expected = balanced] of rows)
   traces['A3 ' + band + ' ' + used] = [[emptyAt({ used, pricing: { baseline: 0, until: 110, edges, ...pricing } }), expected, req]];
 
+const diskCap = 50 * 2 ** 30;
+const diskSample = { source: 'allocated', root: '/workspace', boot: 'boot', complete: true, startedAt: 0, finishedAt: 1, bytes: diskCap };
+
+const low = 42_920_000_000, high = 56_010_000_000;
+const unknownDisk = 'unknown-window', overCap = 'disk.cap';
+for (const [reason, now, samples] of [
+  [unknownDisk, 1, [null, { complete: false }, { finishedAt: 2 }, ...[-1, 0.5].map(bytes => ({ bytes })),
+    ...['root', 'source', 'boot'].map(key => ({ [key]: 'wrong' }))]],
+  [unknownDisk, 45, [{ finishedAt: 45 }]],
+  [unknownDisk, 180, [{ bytes: diskCap }, { bytes: diskCap + 1 }]],
+  ['admit', 179, [{}]], [overCap, 179, [{ bytes: diskCap + 1 }]],
+]) for (const sample of samples)
+  traces['H6 disk ' + now + ' ' + stringify(sample)] = [[firstObservation, reason,
+    sample ? req : { ...req, disk: diskSample }, { sample, now }]];
+const grants = f => f.row.shadow?.grants.length ?? 0;
+
 async function checkClock(f, ...args) {
   const before = f.bytes, result = await f.check(...args);
   if (result.spent === null) equal(f.bytes, before);
   return result;
 }
 for (const [name, trace] of entries(traces)) cases[name] = async ({ f, candidates }) => {
-  await f.write(1, approval);
-  for (const [input, expected, request = null] of trace) {
+  for (const [input, expected, request = null, disk] of trace) {
     if (typeof input === 'string') { await f.write(f.rev, { ...shadowTask, state: input }); continue; }
+    let wakes = 0;
+    if (disk) {
+      const { sample, now } = disk;
+      Object.assign(f.slot, { sample: sample && { ...diskSample, ...sample }, now });
+      if (now === 180 && sample.bytes > diskCap) f.host.disk.refresh = () => wakes++;
+    }
     const actual = { ...await checkClock(f, input, request), incidents: candidates().map(row => [row.reason, row.at]) };
     for (const [key, value] of entries(typeof expected === 'string' ? { reason: expected } : expected)) deepEqual(actual[key], value, key);
+    if (disk) equal(grants(f), Number(expected === 'admit'));
+    if (f.host.disk.refresh) { await drain(); equal(wakes, 1); }
   }
 };
 const repo = mkdtempSync(tmpdir() + '/hull-');
@@ -369,6 +392,8 @@ function fixture(initial = [task]) {
   const root = mkdtempSync(repo + '/state-'), lock = root + '/helm.lock', leases = new Map(), owners = new Map();
   writeFileSync(lock, '');
   const host = { root, identity: identity(root), lock: identity(lock), owners, authenticate: token => leases.get(token), permits: () => true };
+  const slot = { boot: diskSample.boot, now: 1, sample: { ...diskSample } };
+  host.disk = { root: diskSample.root, source: diskSample.source, read: () => slot };
   const archive = (policy = firstObservation.policy, judge = { model: sha('model'), policy: sha('rules') }) => {
     const manifest = { roster, policy, judge }, cut = sha(manifest), file = root + '/bootstrap-' + cut;
     put(file, manifest);
@@ -398,9 +423,9 @@ function fixture(initial = [task]) {
   const stop = (reply, body, patch, opener) => bind({ role: 'hook', subject: agent, protocol: 'v1',
     enrollment: 'legacy', turn: 'turn', reply: [reply, sha(body)], ...patch }, opener).stop(taskId, reply, body);
   const check = (input, request = null, patch = {}) => bind({ observation: sha(request ?? null), ...patch }, {
-    ...reopen({ cut: archive(input.policy).cut }, ownerKey({ ...lead, ...patch })), observe: () => input,
+    ...reopen({ cut: archive(input.policy).cut }, ownerKey({ ...lead, ...patch })), observe: host.observe ?? (() => input),
   }).check(patch.task ?? taskId, request);
-  return { host, archive, enroll, offline, reopen, read, get book() { return read(); }, get row() { return read().rows[0]; },
+  return { host, slot, archive, enroll, offline, reopen, read, get book() { return read(); }, get row() { return read().rows[0]; },
     get rev() { return read().revision; }, get bytes() { return readFileSync(path, 'utf8'); },
     path, bookPath, bind, write, act, stop, check };
 }
@@ -409,18 +434,93 @@ const enrolledFixture = async (rows, revision) => {
   await f.enroll(rows, revision);
   return f;
 };
-for (const [name, prove] of entries(cases)) test(name, async t => {
-  const f = fixture([Object.hasOwn(traces, name) ? shadowTask : task]);
-  const intent = (id = 'action') => f.row.actions.find(action => action.id === id);
-  const native = { runs: 0, lookup: () => undefined,
-    async run(id, input) { const saved = intent(id); deepEqual([input, saved.digest],
-    [saved.plan ?? saved.input, sha(saved.input)]); native.runs++; return native.effect?.(input); } };
-  f.host.native = () => fromEntries(['run', 'lookup', 'target', 'gate', 'preservation', 'remove'].map(method =>
-    [method, async (binding, ...args) => tag(binding, await native[method](
-      ...(['run', 'lookup', 'remove'].includes(method) ? [binding.key[4]] : []), ...args))]));
-  if (!Object.hasOwn(lifecycle, name)) await f.enroll();
-  await prove({ f, act: f.act, candidates: () => f.book.rows.filter(row => row.kind === 'incident'), intent, native, t });
+function mockClock(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', Date.now);
+  return t.mock.timers;
+}
+const ask = (f, request = req) => f.check(firstObservation, request);
+const launch = async (f, request) => [(await ask(f, request)).reason, grants(f)];
+const held = [unknownDisk, 0], granted = ['admit', 1], refused = [overCap, 0];
+const diskTest = (name, prove) => { cases['H6 disk ' + name] = ({ f, t }) => prove(f, t); };
+const flock = (f, fd) => childProcess.spawnSync('flock', fd === undefined ? ['-n', f.host.root + '/helm.lock', 'true'] :
+  ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd ?? 'ignore'] }).status;
+async function withDiskLock(f, run) {
+  const file = await fs.promises.open(f.host.root + '/helm.lock');
+  const timer = setTimeout(() => void file.close(), 800);
+  try {
+    equal(flock(f, file.fd), 0);
+    return await run();
+  } finally { clearTimeout(timer); await file.close(); }
+}
+
+diskTest('cleanup and refill', async f => {
+  const { slot } = f;
+  slot.sample.bytes = high;
+  deepEqual(await launch(f), refused);
+  await withDiskLock(f, () => { slot.sample = null; });
+  deepEqual(await Promise.all([launch(f), launch(f)]), [held, held]);
+  slot.sample = { ...diskSample, bytes: low };
+  deepEqual(await launch(f), granted);
 });
+
+diskTest('cleanup during beforeWrite', async f => {
+  f.host.beforeWrite = () => withDiskLock(f, () => { f.slot.sample = null; });
+  deepEqual(await launch(f), held);
+});
+
+diskTest('adapter faults', async f => {
+  const { disk } = f.host, fail = () => { throw Error('disk'); };
+  let wakes = 0;
+  disk.read = fail;
+  const wake = () => { wakes++; fail(); };
+  for (disk.refresh of [wake, async () => wake()]) {
+    deepEqual(await launch(f), held);
+    await drain();
+  }
+  equal(wakes, 2);
+});
+
+for (const sample of [null, diskSample]) diskTest('contended ' + Boolean(sample), async (f, t) => {
+  f.slot.sample = sample;
+  await withDiskLock(f, async () => {
+    const start = performance.now();
+    deepEqual(await launch(f), held);
+    equal(performance.now() - start <= 500, true);
+  });
+  const lock = flock(f);
+  equal(lock, 0, 'retry lock probe after releasing the holder');
+  f.slot.sample = diskSample;
+  // This retry checks admission after release. The contention call above measures wall time.
+  mockClock(t);
+  const start = Date.now();
+  const retry = await launch(f);
+  deepEqual(retry, granted, 'retry at ' + (Date.now() - start) + ' ms of 500 ms, lock probe ' + lock);
+});
+
+for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded ' + hook, async (f, t) => {
+  const { host } = f, auth = host.authenticate, late = Promise.withResolvers(), timers = mockClock(t);
+  let calls = 0, signal;
+  const stall = (value, active) => {
+    if (!active) return value;
+    signal = active;
+    timers.tick(500);
+    return late.promise.then(() => value);
+  };
+  host[hook] = hook === 'observe' ? (_, __, signal) => stall(firstObservation, signal) : hook === 'beforeWrite' ? signal => stall(undefined, signal) : (token, active) => {
+    const value = auth(token);
+    if (!calls++) return value;
+    equal(flock(f), 1);
+    return stall(value, active);
+  };
+  const start = Date.now();
+  deepEqual([await launch(f), Date.now() - start, signal?.aborted], [held, 500, true]);
+  equal(flock(f), 0);
+  late.resolve();
+  await drain();
+  equal(grants(f), 0);
+});
+
 const otherId = 'task:other', otherTask = { ...shadowTask, id: otherId }, foreign = { ...approval, parent: otherId }, onOther = { task: otherId };
 test('same-task approval required to admit', async t => {
   const original = await enrolledFixture([shadowTask, otherTask]), f = fixture([shadowTask, otherTask]);
@@ -551,26 +651,80 @@ test('legacy action uses only a certified original namespace', async () => {
 });
 const cached = { ...resultHold, correction: null }, order = ['write', 'file-sync', 'rename', 'directory-sync'];
 const cuts = [['write', false], ['file-sync', false], ['rename', false], ['rename', true], ['directory-sync', true], ['failed-sync', true]];
-async function recovery(t, f, run, { old, next, result, replay = result }) {
+for (const [name, expected, deadline] of [
+  ['expiry', held], ['high', refused], ['default', held, 500], ['inherited', held, 10], ['late', granted],
+]) diskTest('cut ' + name, async (f, t) => {
+  const { slot, host } = f, late = name === 'late';
+  const timers = deadline && mockClock(t);
+  if (deadline < 500) host.checkDeadline = () => deadline;
+  host.cut = (_, step) => {
+    if (step !== (late ? 'rename' : 'file-sync')) return;
+    if (name === 'expiry') slot.now = 180;
+    if (name === 'high') slot.sample.bytes = high;
+    if (deadline) timers.setTime(deadline);
+    if (late) {
+      deepEqual([flock(f), grants(f)], [1, 1]);
+      execFileSync('sleep', ['0.55']);
+    }
+  };
+  const { reason, trace } = await ask(f);
+  deepEqual([[reason, grants(f)], trace, fs.existsSync(f.path + '.tmp')], [expected, late ? { late } : undefined, false]);
+  if (deadline) equal(Date.now(), deadline);
+  if (late) {
+    delete host.cut;
+    await withDiskLock(f, () => { slot.sample = null; });
+    deepEqual([await launch(f), await launch(f, nextRequest)], [['reservation', 1], [unknownDisk, 1]]);
+  }
+});
+const fsyncError = 'fsync failed';
+const failSync = fd => {
+  equal(fs.fstatSync(fd).isDirectory(), true);
+  throw Error(fsyncError);
+};
+async function recovery(t, f, run, { old, next, result, replay = result, phases = cuts }) {
   const { path } = f, restore = () => old === undefined ? rmSync(path, { force: true }) : writeFileSync(path, old);
   const read = () => fs.existsSync(path) ? f.bytes : undefined;
-  for (const [phase, survives] of cuts) {
+  for (const [phase, survives] of phases) {
     restore();
     const calls = [], syncFails = phase === 'failed-sync';
     f.host.cut = (file, step) => { equal(file, path); calls.push(step);
-      if (syncFails && step === 'rename') mockOnce(t, 'fsyncSync', fd => { equal(fs.fstatSync(fd).isDirectory(), true); throw Error('fsync failed'); });
+      if (syncFails && step === 'rename') mockOnce(t, 'fsyncSync', failSync);
       if (step === phase) throw Error('writer lost');
     };
-    try { await rejects(run(), syncFails ? /fsync failed/ : /writer lost/); } finally { unmock(t); }
+    try {
+      if (syncFails && result.reason === 'admit') deepEqual(await run(), { ...result, trace: { late: false, syncError: fsyncError } });
+      else await rejects(run(), syncFails ? /fsync failed/ : /writer lost/);
+    } finally { unmock(t); }
     const steps = order.slice(0, order.indexOf(syncFails ? 'rename' : phase) + 1);
     deepEqual([calls, read()], [steps, steps.includes('rename') ? next : old]);
     if (phase === 'rename' && !survives) restore();
+    if (syncFails) await faulted(t, 'fsyncSync', failSync, () => rejects(run(), /fsync failed/));
     let commits = 0;
     f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
     deepEqual([await run(), await run()], [survives ? replay : result, replay]);
     deepEqual([read(), commits], [next, Number(!survives)]);
   }
 }
+for (const request of [null, req]) diskTest('failed sync ' + (request ? 'grant' : 'observation'), async (f, t) => {
+  const run = () => ask(f, request), old = f.bytes;
+  const result = await run(), next = f.bytes, replay = await run();
+  await recovery(t, f, run, { old, next, result, replay, phases: [cuts.at(-1)] });
+});
+for (const [name, prove] of entries(cases)) test(name, async t => {
+  const admission = Object.hasOwn(traces, name) || name.startsWith('H6 disk ');
+  const f = fixture([admission ? shadowTask : task]);
+  const intent = (id = 'action') => f.row.actions.find(action => action.id === id);
+  const native = { runs: 0, lookup: () => undefined,
+    async run(id, input) { const saved = intent(id); deepEqual([input, saved.digest],
+    [saved.plan ?? saved.input, sha(saved.input)]); native.runs++; return native.effect?.(input); } };
+  f.host.native = () => fromEntries(['run', 'lookup', 'target', 'gate', 'preservation', 'remove'].map(method =>
+    [method, async (binding, ...args) => tag(binding, await native[method](
+      ...(['run', 'lookup', 'remove'].includes(method) ? [binding.key[4]] : []), ...args))]));
+  if (!Object.hasOwn(lifecycle, name)) await f.enroll();
+  if (admission) await f.write(1, approval);
+  await prove({ f, act: f.act, candidates: () => f.book.rows.filter(row => row.kind === 'incident'), intent, native, t });
+});
+
 function checkedStop(f, row, reply = 'reply', judge, turn = 'first') {
   const { cut, manifest, file } = f.archive(undefined, judge), body = 'HOLD until review.';
   const evidence = { project: lead.project, lead: lead.lead, task: taskId, reply, issuer: agent, config: cut, ...manifest.judge, turn, digest: sha(body),
@@ -628,7 +782,6 @@ test('shadow Stop commits checked capture and intent once', async t => {
   deepEqual([capturedRevision, capture.revision, capture.kind, capture.state, capture.index, capture.span], [2, 2, 'incident', 'unresolved', 0, body]);
   await recovery(t, f, stop, { old, next, result: resultHold, replay: cached });
   f.host.cut = (_, step) => { if (step === 'directory-sync') commits++; };
-  await faulted(t, 'fsyncSync', () => { throw Error('observer sync failed'); }, () => rejects(stop(), /observer sync failed/));
   await rejects(stop('Changed'), /reply changed/);
   await denied(stop(body, { grant: 'other' }));
   for (const [record, field, message] of [...keys(evidence.receipts).map(index => [evidence.receipts, index, /evidence changed/]),
@@ -697,10 +850,9 @@ test('judge claims off-lock, recovers both interruptions and settles the archive
     [7, 'HOLD', [value, unavailable], 3, 1]);
 });
 test('judge timeout retains the worker slot and never accepts late evidence', async t => {
-  const f = await enrolledFixture(), late = Promise.withResolvers(), signals = [], { timers } = t.mock;
+  const f = await enrolledFixture(), late = Promise.withResolvers(), signals = [];
   const a = await queueJudge(f, 'first'), b = await queueJudge(f, 'second'), c = await queueJudge(f, 'third');
-  timers.enable({ apis: ['setTimeout', 'Date'] });
-  t.mock.method(performance, 'now', Date.now);
+  const timers = mockClock(t);
   f.host.native = () => ({ lookup(binding, abort) {
     if (signals.push(abort) === 1) { timers.tick(1000); return late.promise.then(() => tag(binding, null)); }
     timers.setTime(Date.now() + (signals.length === 2 ? 1000 : 1001));

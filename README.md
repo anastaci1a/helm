@@ -1,7 +1,10 @@
 # Helm
 
-- `helm(host, credential)` authenticates a scoped grant and opens its project and lead's revisioned owner book under the pinned host lock. Offline provisioning certifies registered roots and legacy ownership.
-- `check(taskId, request)` uses trusted usage, state, complete events and the offline policy. Missing boundaries hold transfers. Reset confirmation binds account, plan time, outcome and replacement cycle.
-- Stop commits capture, HOLD and checked intent together. Import certifies the original grant. Enrolled turns pin bootstrap, model and judge policy digests. Re-bootstrap retains their archives.
-- Signed landing approval binds `expected`, `result` and the declaration. Helm verifies Git trees, Hull and `gate(result)`. A moved target needs fresh approval. `close` checks the artifact hash.
-- Native calls bind owner, task, action, step, grant and certified legacy namespace. Null means absent and undefined means unknown. Removal requires confirmed stop, ownership and preservation.
+- `helm(host, credential)` authenticates scoped grants under the pinned owner-book lock. Offline provisioning certifies roots and legacy ownership.
+- `check` trusts usage, state, complete events and offline policy. Missing boundaries hold. Reset binds account, plan time, outcome and replacement cycle.
+- Admission tries pinned helm.lock without waiting. Rename commits before 500 ms or the earlier host deadline on bounded storage. Grants trace late replies and sync errors.
+- `disk.read()` supplies samples matching registered root/source and current boot. Complete monotonic walks <45 s, age <180 s. Allocated bytes >50 GiB refuse. Unknown holds and wakes.
+- The adapter coalesces refreshes, revokes walks and clears samples under lock before cleanup acknowledgement and on same-boot restart.
+- Stop commits capture, HOLD and checked intent together. Import certifies original grants. Enrolled turns pin bootstrap, model and judge policy digests. Re-bootstrap keeps their archives.
+- Signed landing binds `expected`, `result` and declaration. Helm verifies Git trees, Hull and `gate(result)`. Moved targets require fresh approval. Close checks artifact hashes.
+- Native calls bind owner, task, action, step, grant and certified legacy namespace. Null means absent, undefined unknown. Removal requires confirmed stop, ownership and preservation.

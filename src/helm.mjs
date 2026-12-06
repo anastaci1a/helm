@@ -7,17 +7,30 @@ import {
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
-async function locked(path, identity, run) {
+const closedWindow = Symbol('unknown-window'), diskOverrun = Symbol('disk.cap');
+async function bounded(deadline, run, timeout) {
+  const abort = new AbortController();
+  let timer;
+  const elapsed = new Promise(resolve => {
+    timer = setTimeout(() => { abort.abort(); resolve(timeout); }, Math.ceil(deadline - performance.now()));
+  });
+  try { return await Promise.race([run(abort.signal, elapsed), elapsed]); }
+  finally { clearTimeout(timer); }
+}
+async function locked(path, identity, run, signal) {
+  if (signal?.aborted) throw closedWindow;
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  const worker = run === undefined;
+  const worker = run === undefined, immediate = worker || signal;
   let status;
   try {
     const stat = fstatSync(fd);
     requireThat((worker ? stat.isDirectory() : regular(stat)) && same(identity, fileIdentity(stat)), 'host lock replaced');
-    const child = spawn('flock', ['-x', ...(worker ? ['-n', '-E', '75'] : ['-w', '10']), '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
-    [status] = await once(child, 'exit');
+    const child = spawn('flock', ['-x', ...(immediate ? ['-n', '-E', '75'] : ['-w', '10']), '3'], { signal, stdio: ['ignore', 'ignore', 'ignore', fd] });
+    [status] = await once(child, 'exit').catch(error => { throw signal?.aborted ? closedWindow : error; });
+    if (signal?.aborted) throw closedWindow;
     if (status === 0) return worker ? () => closeSync(fd) : await run();
-    requireThat(worker && status === 75, 'host lock unavailable');
+    requireThat(immediate && status === 75, 'host lock unavailable');
+    if (signal) throw closedWindow;
   } finally {
     if (!worker || status !== 0) closeSync(fd);
   }
@@ -41,7 +54,7 @@ const valid = (shape, value) => Object.entries(shape).every(([key, rule]) =>
   typeof rule === 'function' ? rule(value?.[key]) : rule === value?.[key]);
 const taskShape = { declaration: Boolean, state: state => states.includes(state) };
 const questionShape = { opened: Number.isFinite, default: value => value !== undefined };
-const windowShape = { fresh: true, cycle: cycle => typeof cycle === 'string' && Boolean(cycle),
+const windowShape = { fresh: true, cycle: text,
   cycle_started_at: Number.isFinite, resets_at: Number.isFinite };
 const preservationShape = { stop: 'confirmed', reachable: true, work: work => ['clean', 'saved'].includes(work), resources: Array.isArray };
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -134,9 +147,10 @@ function clock(books, task, previous, { state, events, now }) {
 function peerBooks(root, owners, own) {
   const files = new Set(readdirSync(root).filter(name => /^book-.+\.json$/.test(name))), books = [];
   for (const [key, { offlineImport, tasks }] of owners) {
-    files.delete('book-' + hash(key) + '.json');
+    const name = 'book-' + hash(key) + '.json';
+    files.delete(name);
     if (key === own) continue;
-    try { books.push(validateBook(read(join(root, 'book-' + hash(key) + '.json')), JSON.parse(key), tasks).rows); } catch (error) {
+    try { books.push(validateBook(read(join(root, name)), JSON.parse(key), tasks).rows); } catch (error) {
       if (error.code !== 'ENOENT' || offlineImport) return;
     }
   }
@@ -185,7 +199,7 @@ function admission(task, rows, { now, pricedAt = now, request: { id, account, sc
   }
   return underuse ? 'underuse' : 'admit';
 }
-async function check(id, input, { rows, records, save, stageOnce }, peers) {
+function check(id, input, { rows, records, stageOnce }, peers, entries) {
   const task = rows.get(id);
   const { now, request, policy } = input;
   const previous = task.shadow ?? {};
@@ -202,7 +216,6 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
   const own = [...claims.values()].filter(grant => grant.row === task);
   const depleted = own.some(grant => [...windows(grant.account).values()].some(exhausted));
   const stop = previous.stop ?? (spent >= 2 * size ? 'twice-size' : depleted ? 'exhausted' : null);
-  const entries = [];
   for (const { id, account } of own) {
     const at = openRun(runs.get(id))?.idle, session = sessions.find(row => row.id === id);
     if (session?.activity !== 'idle' || !['idle', 'turn_ended'].includes(session.live_activity?.state) || !may(task, ['running']) ||
@@ -215,7 +228,7 @@ async function check(id, input, { rows, records, save, stageOnce }, peers) {
   const kept = grants.filter(grant => grant.row === task).map(({ row, ...grant }) => grant);
   if (admitted) kept.push({ id: request.id, account: request.account, at: now, cut: { cursor: input.events.result.cursor, event: mark(history, input.events.result.cursor) } });
   const shadow = { at: now, grants: kept, stop };
-  if (entries.length || !same(previous, shadow)) await save([...entries, { ...task, shadow }]);
+  if (entries.length || !same(previous, shadow)) entries.push({ ...task, shadow });
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop, grants: kept };
 }
 export function landingEvidence(d, hull, base, tree) {
@@ -327,20 +340,38 @@ const read = (path, expectedHash) => withFile(path, constants.O_NONBLOCK, fd => 
   return JSON.parse(bytes);
 });
 const sync = path => withFile(path, 0, fsyncSync);
-function replace(path, value, cut) {
+function replace(path, value, cut, verify) {
   const temporary = path + '.tmp';
   rmSync(temporary, { force: true });
   writeFileSync(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
   cut(path, 'write');
   sync(temporary);
   cut(path, 'file-sync');
+  let grant;
+  try { grant = verify?.(); } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
   renameSync(temporary, path);
   cut(path, 'rename');
-  sync(dirname(path));
+  try { sync(dirname(path)); } catch (error) {
+    if (!grant) throw error;
+    grant.trace = { syncError: error.message };
+    return;
+  }
   cut(path, 'directory-sync');
 }
 const fields = (value, schema) => plain(value) && Object.keys(value).every(key => Object.hasOwn(schema, key)) && valid(schema, value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
+function workspaceDisk(disk, root, source) {
+  try {
+    const { boot, now, sample } = disk.read();
+    if ([root, source, boot].every(text) && valid({ root, source, boot, complete: true, bytes: integer }, sample) &&
+        ordered(0, sample.startedAt, sample.finishedAt, now) && sample.finishedAt - sample.startedAt < 45 &&
+        now - sample.startedAt < 180) return sample.bytes > 50 * 2 ** 30 ? diskOverrun : undefined;
+  } catch {}
+  return closedWindow;
+}
 const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
 const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => ['five_hour', 'seven_day'].includes(name) && fields(row, pace)) };
 const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
@@ -408,6 +439,7 @@ const roles = new Map(Object.entries({
 export function helm(host, credential) {
   const { root, identity, lock } = structuredClone({ root: host.root, identity: host.identity, lock: host.lock });
   const lockPath = join(root, 'helm.lock');
+  const disk = host.disk, { root: diskRoot, source } = disk ?? {};
   const pinned = () => {
     directory(root, identity);
     requireThat(same(lock, fileIdentity(lstatSync(lockPath))), 'host lock replaced');
@@ -425,11 +457,15 @@ export function helm(host, credential) {
       projects.set(directoryKey, project);
     }
   }
-  const edit = (verb, input, run) => {
+  const edit = (verb, input, run, launch) => {
     const snapshot = structuredClone(input);
     directory(root, identity);
     return locked(lockPath, lock, async () => {
-      const actor = structuredClone(await host.authenticate(credential));
+      launch?.timely();
+      const actor = structuredClone(await (launch
+        ? Promise.race([host.authenticate(credential, launch.signal), launch.elapsed])
+        : host.authenticate(credential)));
+      launch?.timely();
       requireThat(roles.get(actor?.role)?.includes(verb) && text(actor.subject));
       const live = async () => {
         requireThat(same(actor, await host.authenticate(credential)));
@@ -450,9 +486,11 @@ export function helm(host, credential) {
       const judgeAt = config => config === cut ? active.judge : bootstrap(root, config, rosterAt(config)).judge;
       const path = join(root, 'book-' + hash(ownerKey) + '.json');
       const publish = async next => {
-        await host.beforeWrite?.();
-        await live();
-        replace(path, next, host.cut ?? (() => {}));
+        if (!launch) {
+          await host.beforeWrite?.();
+          await live();
+        }
+        replace(path, next, host.cut ?? (() => {}), launch?.verify);
       };
       let book, importHeld = false;
       try { book = validateBook(read(path), owner, registration.tasks); } catch (error) {
@@ -462,9 +500,64 @@ export function helm(host, credential) {
         requireThat(importHeld === (verb === 'stop'), importHeld ? 'legacy book held: judge binding changed' : undefined);
         if (!importHeld) await publish(book);
       }
-      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd, rosterAt, judgeAt, importHeld });
-    });
+      return run(snapshot, rowBook(book, actor, publish), actor, live, { registration, active, cwd, rosterAt, judgeAt, importHeld, ownerKey });
+    }, launch?.signal);
   };
+  async function launchCheck(id, request) {
+    const deadline = Math.min(performance.now() + 500, host.checkDeadline?.() ?? Infinity);
+    const result = await bounded(deadline, async (signal, elapsed) => {
+      const timely = () => {
+        if (signal.aborted || !(performance.now() < deadline)) throw closedWindow;
+      };
+      timely();
+      request = structuredClone(request);
+      const launch = { signal, elapsed, timely };
+      const inspect = run => edit('check', null, (_, book, actor, _live, { active: { policy }, ownerKey }) =>
+        run({ actor, book, policy, peers: peerBooks(root, owners, ownerKey) }), launch);
+      let observed;
+      const plan = ({ book, policy, peers }) => {
+        const entries = [];
+        const result = check(id, { ...observed, request, policy }, book, peers, entries);
+        return { entries, result };
+      };
+      const initial = await inspect(view => view);
+      const { actor } = initial;
+      timely();
+      requireThat(id === actor.task && actor.observation === digest(request ?? null) && (!request || actor.role === 'lead'));
+      if (!initial.book.rows.has(id)) return { reason: 'unknown-task' };
+      observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal));
+      timely();
+      const writing = plan(initial).entries.length;
+      if (writing) await host.beforeWrite?.(signal);
+      timely();
+      return inspect(async view => {
+        requireThat(same(actor, view.actor));
+        const { entries, result } = plan(view);
+        if (entries.length && !writing) throw closedWindow;
+        launch.verify = () => {
+          pinned();
+          const grant = result.reason === 'admit' && result;
+          const reason = grant && workspaceDisk(disk, diskRoot, source);
+          timely();
+          if (reason) throw reason;
+          return grant;
+        };
+        if (entries.length) await view.book.save(entries);
+        else timely();
+        return result;
+      });
+    }, closedWindow).catch(reason => {
+      if (reason === closedWindow || reason === diskOverrun) return reason;
+      throw reason;
+    });
+    if (result === closedWindow) setImmediate(async () => {
+      try { await disk?.refresh?.(); } catch {}
+    });
+    if (typeof result === 'symbol') return { reason: result.description };
+    const late = performance.now() >= deadline;
+    if (result.reason === 'admit' && (late || result.trace)) result.trace = { ...result.trace, late };
+    return result;
+  }
   return {
     read: id => edit('read', id, (id, { rows }) => rows.get(id)),
     write: (expected, row) => edit('write', [expected, row], (input, book) => book.write(...input)),
@@ -480,13 +573,7 @@ export function helm(host, credential) {
       requireThat(task?.hold && (task.holder ? task.holder === actor.subject && actor.role === 'operator' : actor.role === 'lead'));
       return save([{ ...task, hold: undefined, holder: undefined }]);
     }),
-    check: (id, request) => edit('check', [id, request], async ([id, request], book, actor, live, { active: { policy } }) => {
-      requireThat(id === actor.task && actor.observation === digest(request ?? null) && (!request || actor.role === 'lead'));
-      if (!book.rows.has(id)) return { reason: 'unknown-task' };
-      const observed = structuredClone(await host.observe(actor, structuredClone(request)));
-      await live();
-      return check(id, { ...observed, request, policy }, book, peerBooks(root, owners, JSON.stringify(scopeOf(actor).slice(0, 2))));
-    }),
+    check: launchCheck,
     expire: (id, now) => edit('expire', [id, now], ([id, now], { rows, save }, actor) => {
       requireThat(id === actor.action && Number.isFinite(now) && now === actor.now);
       const row = rows.get(id);
@@ -555,10 +642,10 @@ export function helm(host, credential) {
       try {
         const { binding, reply, proof, actor, live, outcome } = await step();
         if (!binding) return outcome;
-        const { config, model, policy } = proof, abort = new AbortController(), unavailable = { unavailable: true };
-        const { signal } = abort, timeout = 1000, deadline = performance.now() + timeout;
-        const timer = setTimeout(() => abort.abort(), timeout), timely = () => !signal.aborted && performance.now() < deadline;
-        work = (async () => {
+        const { config, model, policy } = proof, unavailable = { unavailable: true };
+        const deadline = performance.now() + 1000;
+        const observed = await bounded(deadline, signal => work = (async () => {
+          const timely = () => !signal.aborted && performance.now() < deadline;
           await live();
           const bridge = timely() && host.native(structuredClone(actor));
           const call = (method, ...args) => timely() ? bridge[method](...args, signal) : undefined;
@@ -570,9 +657,7 @@ export function helm(host, credential) {
             value = await receive(call('submitOnce', structuredClone(binding), structuredClone({ reply, proof })));
           }
           return fields(value, { config, model, policy, complete: value => typeof value === 'boolean' }) && timely() ? value : unavailable;
-        })().catch(() => unavailable);
-        const observed = await Promise.race([work, new Promise(resolve => signal.addEventListener('abort', () => resolve(unavailable), { once: true }))]);
-        clearTimeout(timer);
+        })().catch(() => unavailable), unavailable);
         return (await step({ outcome: observed, claim: binding.digest }, actor)).outcome;
       } finally { if (release) void work.then(release); }
     },
