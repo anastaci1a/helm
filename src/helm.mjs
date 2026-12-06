@@ -350,10 +350,22 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     await publish({ owner, revision: revision + 1, rows: records }, final);
     return ++revision;
   }
+  function read(id) {
+    const row = rows.get(id);
+    if (!valid({ kind: 'promise', type: 'defect', state: 'open' }, row)) return row;
+    const holder = records.findLast(task => task.kind === 'task' &&
+      task.declaration.defects?.[actor.task]?.[id] === true) ?? rows.get(actor.task);
+    if (holder.id === actor.task && row.owner && row.owner !== holder.owner) return row;
+    const relinquished = ['closed', 'dropped'].includes(holder.state) ||
+      holder.actions?.some(action => action.grant && action.plan?.kind === 'retire' && !abandoned(action));
+    return { ...row, owner: relinquished ? actor.lead : holder.owner };
+  }
   function write(expected, row, successor) {
     cas(expected);
     requireThat(recordIdentity(row), 'invalid record identity');
     const prior = rows.get(row.id), root = rows.get(actor.task);
+    if (row.owner && row.owner !== actor.worker && row.owner === read(row.id)?.owner)
+      row.owner = prior.owner;
     const isTask = row.kind === 'task';
     requireThat(isTask ? actor.role === 'lead' && row.id === actor.task && row.owner === actor.worker && row.parent === undefined :
       root && (row.parent === undefined || row.parent === actor.task) && (row.owner === undefined || row.owner === actor.worker));
@@ -385,7 +397,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     }
     return save(signed && row.result && root.state === 'ready' ? [entry, { ...root, state: 'reviewed' }] : [entry]);
   }
-  return { rows, records, stageOnce, save, write, cas };
+  return { rows, records, stageOnce, save, read, write, cas };
 }
 const scopeOf = ({ project, lead, task }) => [project, lead, task];
 const nativeValue = (proof, { key, grant, digest }) =>
@@ -715,7 +727,7 @@ export function helm(host, credential) {
   };
   const transaction = (verb, input, run) => enter(verb, context => edit(verb, input, run, context));
   return {
-    read: id => transaction('read', id, (id, { rows }) => rows.get(id)),
+    read: id => transaction('read', id, (id, book) => book.read(id)),
     write: (expected, row, successor) => transaction('write', [expected, row, successor], (input, book) => book.write(...input)),
     hold: (expected, reason) => transaction('hold', [expected, reason], ([expected, reason], { rows, save, cas }, actor) => {
       cas(expected);

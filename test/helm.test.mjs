@@ -1520,3 +1520,16 @@ checkTest('a missing event provider cannot match an account prefix', async () =>
   event.provider = 'undefined';
   equal((await checkClock(f, input)).spent, 20);
 });
+for (const parent of [taskId, otherId]) checkTest('defect owner before dispatch ' + parent, async () => {
+  const f = fixture(), plan = retirePlan([]), launch = { ...lead, ...onOther, worker: 'next' };
+  await f.enroll([task, { kind: 'promise', type: 'defect', state: 'open', id: promiseId, parent: taskId, owner: agent }], 1, launch);
+  f.host.native = () => ({ preservation: b => tag(b, plan), submitOnce: async b => {
+    equal((await f.bind().read(promiseId)).owner, lead.lead);
+    return tag(b, b.key[5] ? plan.generation : sha(plan));
+  } });
+  equal(await f.act(generation), sha(plan));
+  await f.write(f.rev, { ...otherTask, owner: launch.worker, declaration: { defects: { [parent]: { [promiseId]: true } } } }, launch);
+  const row = await f.bind().read(promiseId);
+  equal(row.owner, parent === taskId ? launch.worker : lead.lead);
+  await f.write(f.rev, { ...row, state: 'closed' });
+});
