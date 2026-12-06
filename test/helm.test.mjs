@@ -221,14 +221,14 @@ const start = (at, id = 'a', source = 'startup') => [id, 'session_started', at, 
 const stop = (at, id = 'a', detail = { reason: 'prompt_input_exit' }) => [id, 'session_ended', at, detail];
 const a1 = start(110), history = [a1], closed = [a1, stop(120)], runA = [running('a', 110)];
 const request = (id = 'a', target = account) => ({ id, account: target, ...proof });
-const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, pricing, slots = 4, first = 1, cut, snapshot, page } = {}) => {
-  const seven_day = patch && { fresh: true, current: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 10000, used_percent: used, ...patch };
-  const pace = { windows: { seven_day: { baseline: used, gross: 0, edges: [used + 18.75, used + 25], until: 10000, cycle: 'week', ...pricing } } };
+const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, name = 'seven_day', pricing, slots = 4, first = 1, cut, snapshot, page } = {}) => {
+  const window = patch && { fresh: true, current: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 10000, used_percent: used, ...patch };
+  const pace = { windows: { [name]: { baseline: used, gross: 0, edges: [used + 18.75, used + 25], until: 10000, cycle: 'week', ...pricing } } };
   const events = journal.map(([session_id, kind, at, detail = {}, provider = 'claude'], index) =>
     ({ seq: index + first, session_id, provider, source: provider === 'claude' && !kind.startsWith('run_') ? 'hook' : 'supervisor', kind, at, detail }));
   return {
     now, source, policy: { slots, stallSeconds: 20, accounts: fromEntries(accountIds.map(id => [id, pace])) },
-    usage: { result: { accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { seven_day } } })) } },
+    usage: { result: { accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { [name]: window } } })) } },
     state: { result: { snapshot: { observed_at: now, fresh: true, current: true, ...snapshot }, sessions } },
     events: { result: { cursor: events.length + first - 1, gap: false, more: false, events, cut: { open_gaps: [], dropped: null, oldest: { seq: first }, ...cut }, ...page } },
   };
@@ -630,8 +630,16 @@ const enrolledFixture = async (rows, revision) => {
   return f;
 };
 const approvedFixture = declaration => enrolledFixture([{ ...shadowTask, declaration }, { ...approval, declaration }]);
-const ask = (f, request = req) => f.check(firstObservation, request);
-const launch = async (f, request) => [(await ask(f, request)).reason, grants(f)];
+const ask = (f, request = req, input = firstObservation) => f.check(input, request);
+const launch = async (f, ...args) => [(await ask(f, ...args)).reason, grants(f)];
+for (const [name, span] of [['seven_day', 604800], ['five_hour', 18000]]) {
+  for (const [offset, lag] of [[0, 1], [1, 1], [span, 1], [span + 1, 1], [691200, 0]]) checkTest(name + ' reset offset ' + offset, async () => {
+    const f = await approvedFixture({ ...shadowTask.declaration, accounts: { [account]: [name] } });
+    const patch = { starts_on_first_use: true, observed_at: 100, resets_at: 100 + offset };
+    const input = emptyAt({ name, used: 5, patch }, 100 + lag);
+    deepEqual(await launch(f, req, input), offset === span ? granted : held);
+  });
+}
 const planHead = position => ({ writer: 'protected LEAD', position });
 const review = hash('review'), findings = [[review, 0], [review, 1]];
 const changesSeal = ['plan', 'D', artifact, 'R', review, 'CHANGES', findings];
@@ -1491,7 +1499,7 @@ checkTest('declared tree, pricing time, usage, horizon and pacing schema', async
   equal((await check(emptyAt({ pricing: { edges: weeklyEdges } }), request('weekly'))).reason, 'admit');
   for (const [input, expected, id] of [[{ ...firstObservation, pricedAt: 101 }, unknownPolicy], [{ ...firstObservation, pricedAt: 99 }, 'admit', 'd'],
     [emptyAt({ used: 10, pricing: { gross: 20 } }), 'pacing'], [emptyAt({ pricing: { gross: 18 } }, 9950), 'admit'],
-    ...[10000, 10001].map(now => [emptyAt(undefined, now), unknownPolicy, 'c'])])
+    ...[10000, 10001].map(now => [emptyAt({ patch: { resets_at: 10002 } }, now), unknownPolicy, 'c'])])
     equal((await check(input, request(id))).reason, expected);
 });
 checkTest('a reviewer signature promotes a ready task to reviewed', async () => {

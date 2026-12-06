@@ -49,8 +49,8 @@ const valid = (shape, value) => Object.entries(shape).every(([key, rule]) =>
   typeof rule === 'function' ? rule(value?.[key]) : rule === value?.[key]);
 const taskShape = { declaration: Boolean, state: state => states.includes(state) };
 const questionShape = { opened: Number.isFinite, default: value => value !== undefined };
-const windowShape = { fresh: true, cycle: text,
-  cycle_started_at: Number.isFinite, resets_at: Number.isFinite };
+const windowSeconds = { five_hour: 18000, seven_day: 604800 };
+const windowShape = { fresh: true, cycle: text, resets_at: Number.isFinite };
 const assigned = (plan, { session, generation }) => text(session) && text(generation) &&
   valid({ session, generation, allocation: text }, plan);
 const abandoned = ({ plan, input }) => plan?.kind === 'retire' && !assigned(plan, input ?? {});
@@ -62,8 +62,8 @@ const incident = (task, identity, evidence) => ({
 });
 function meter({ usage, now }, account, name) {
   const window = usage?.result?.accounts?.find?.(row => row.account_id === account)?.meter?.windows?.[name];
-  if (valid(windowShape, window) && window.current === true && ordered(window.observed_at, now) &&
-      window.cycle_started_at <= window.observed_at && ordered(0, window.used_percent, 100)) return window;
+  if (valid(windowShape, window) && window.current === true && ordered(window.cycle_started_at, window.observed_at, now) &&
+      now < window.resets_at && window.resets_at - window.observed_at <= windowSeconds[name] && ordered(0, window.used_percent, 100)) return window;
 }
 const openRun = list => list.at(-1)?.end === undefined ? list.at(-1) : undefined;
 const mark = (history, n, event = history[n - history[0]?.seq]) => event && [event.seq, event.session_id, event.at];
@@ -475,7 +475,7 @@ function workspaceDisk(disk, root, source) {
   return closedWindow;
 }
 const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
-const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => ['five_hour', 'seven_day'].includes(name) && fields(row, pace)) };
+const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => Object.hasOwn(windowSeconds, name) && fields(row, pace)) };
 const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
   accounts: value => plain(value) && Object.entries(value).every(([id, row]) => /^[\w-]+:[\w-]+$/.test(id) && fields(row, accountPolicy)) };
 function bootstrap(root, cut, roster) {
