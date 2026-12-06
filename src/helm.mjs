@@ -292,8 +292,10 @@ function check(request, { book, peers, actor, head: { decision } }, entries, inp
     grants.push({ id: request.id, account: request.account, binding, intent: request, revision: decision.revision,
       at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { cursor, ...(event && { event }) } });
   }
-  const shadow = { at: now, grants, stop };
-  if (entries.length || (fresh || latest.size < occupied || stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)) entries.push({ ...task, shadow });
+  const refused = !grants.length && (previous.refused || Boolean(request && task.declaration.defects));
+  const shadow = { at: now, grants, stop, ...(refused && { refused }) };
+  if (entries.length || (fresh || refused && !previous.refused || latest.size < occupied ||
+      stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)) entries.push({ ...task, shadow });
   if (retry) return admitted || retry.receipt ? replayGrant(retry) : dispatchRefused(verdict);
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop,
     grants: request ? fresh ? grants.slice(-1) : [] : grants };
@@ -356,7 +358,10 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     const holder = records.findLast(task => task.kind === 'task' &&
       task.declaration.defects?.[actor.task]?.[id] === true) ?? rows.get(actor.task);
     if (holder.id === actor.task && row.owner && row.owner !== holder.owner) return row;
-    const relinquished = ['closed', 'dropped'].includes(holder.state) ||
+    const { shadow } = holder;
+    const relinquished = holder.id !== actor.task && (shadow?.refused ||
+      shadow?.grants?.length && shadow.grants.every(grant => grant.receipt?.kind === 'no-effect')) ||
+      ['closed', 'dropped'].includes(holder.state) ||
       holder.actions?.some(action => action.grant && action.plan?.kind === 'retire' && !abandoned(action));
     return { ...row, owner: relinquished ? actor.lead : holder.owner };
   }
