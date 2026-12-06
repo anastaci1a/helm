@@ -1,10 +1,15 @@
 # Helm
 
-- `helm` locks authenticated books. Provisioning certifies roots and owners.
-- `check` requires current policy and complete observations. Settled grants replay. Reset binds account, plan time, outcome and replacement cycle.
-- Admission tries pinned helm.lock without waiting. On bounded storage, rename commits before 500 ms or the host deadline. Grants trace late replies and sync errors.
-- `disk.read()` supplies samples matching registered root/source and current boot. Complete monotonic walks <45 s, age <180 s. Allocated bytes >50 GiB refuse. Unknown holds and wakes.
-- Adapters coalesce refreshes, revoke walks and clear samples under lock before acknowledging cleanup and on same-boot restart.
+- `helm` authenticates before locking. Provision roots and owners.
+- `check` binds membership, head, policy and observations. Grants replay. Reset binds account, plan time, outcome and cycle.
+- Sync staging before helm.lock. Fence head, versions, books and deadline at rename. Unlock before directory sync.
+- Trace lateness, sync errors and retire intent.
+- Budgets (ms). Write, expire, hold, release 300. Read, check, stop 500. Judge, act 1,000. Deadlines propagate.
+- `disk.read()` binds samples to registered root/source and current boot. Complete monotonic walks <45 s, age <180 s. Allocated bytes >50 GiB refuse. Unknown holds and wakes.
 - Stop commits capture, HOLD and checked intent together. Import certifies original grants. Enrolled turns pin bootstrap, model and judge policy digests. Re-bootstrap keeps their archives.
-- Signed landing binds `expected`, `result` and declaration. Helm verifies Git trees, Hull and `gate(result)`. Moved targets require fresh approval. Close checks artifact hashes.
-- Native calls bind owner, task, action, step, grant and certified legacy namespace. Null means absent, undefined unknown. Removal requires confirmed stop, ownership and preservation.
+- Signed landing binds `expected`, `result` and declaration. Verify trees, Hull and `gate(result)`. Target moves require fresh approval. Close checks artifact hashes.
+- Synchronous `version()` orders authority, roster, policy and evidence. Reclaim staging at quiescence.
+- Coalesce refreshes. Revoke walks and clear samples under lock on cleanup and restart.
+- `submitOnce(binding, plan, condition, signal)` binds grant, digest and plan to durable keys. Fence authorization, intent, deadline and target.
+- Lookup null is absent, undefined unknown. Retirement requires confirmed stop, ownership and preservation.
+- Cutover proves provider overlap/restart, deployment occupancy, peer progress and 7,000 ms low-load U-R4 parity.
