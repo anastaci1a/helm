@@ -379,12 +379,15 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     const isTask = row.kind === 'task';
     requireThat(isTask ? actor.role === 'lead' && row.id === actor.task && row.owner === actor.worker && row.parent === undefined :
       root && (row.parent === undefined || row.parent === actor.task) && (row.owner === undefined || row.owner === actor.worker));
-    if (row.kind === 'promise' && row.type != null) requireThat(typeof row.type === 'string');
-    if (row.kind === 'promise' && [prior?.type, row.type].includes('defect') &&
-        !(prior && valid({ type: prior.type, state: prior.state, artifact: prior.artifact }, row))) {
-      requireThat(actor.role === 'lead' || !prior && row.state === 'open');
-      requireThat(row.state === 'open' || sha256(row.artifact) && rows.values().some(review =>
-        approved(root, review) && review.defect === row.id && review.artifact === row.artifact));
+    if (row.kind === 'promise') {
+      const { type, state, artifact } = row;
+      const changed = key => !same(prior?.[key], row[key]);
+      requireThat(type == null || typeof type === 'string' || !changed('type'));
+      if ([prior?.type, type].includes('defect') && ['type', 'state', 'artifact'].some(changed)) {
+        requireThat(actor.role === 'lead' || !prior && state === 'open');
+        requireThat(state === 'open' || sha256(artifact) && rows.values().some(review =>
+          approved(root, review) && review.defect === row.id && review.artifact === artifact));
+      }
     }
     if (isTask && (!valid(taskShape, row) || (prior && !same(prior.declaration, row.declaration))))
       throw Error('invalid task declaration or state');

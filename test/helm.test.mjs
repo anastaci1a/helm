@@ -1549,10 +1549,16 @@ checkTest('a missing event provider cannot match an account prefix', async () =>
   event.provider = 'undefined';
   equal((await checkClock(f, input)).spent, 20);
 });
-for (const [parent, outcome] of [[taskId], [otherId], [taskId, 'scope'], [taskId, 'no-effect']]) checkTest('defect custody ' + (outcome ?? parent), async () => {
+for (const [parent, outcome] of [[taskId], [otherId], [taskId, 'scope'], [taskId, 'no-effect'], [null, 'defect'], [null, 17]]) checkTest('defect custody ' + (outcome ?? parent), async () => {
   const f = fixture(), plan = retirePlan([]), launch = { ...lead, ...onOther, worker: 'next' };
-  await f.enroll([task, { kind: 'promise', type: 'defect', state: 'open', id: promiseId, parent: taskId, owner: agent }], 1, launch);
+  const row = { kind: 'promise', type: parent ? 'defect' : outcome, state: 'open',
+    id: promiseId, parent: taskId, owner: agent, artifact: { file: 'trace' } };
+  await f.enroll(outcome === 'defect' ? [task] : [task, row], 1, launch);
   const { read } = f.bind(), owner = async () => (await read(promiseId)).owner;
+  if (outcome === 'defect') await f.write(f.rev, row, worker);
+  await f.write(f.rev, { ...await read(promiseId), note: 'updated' }, worker);
+  equal((await read(promiseId)).note, 'updated');
+  if (!parent) return;
   f.host.native = () => ({ preservation: b => tag(b, plan), submitOnce: async b => {
     equal(await owner(), lead.lead);
     return tag(b, b.key[5] ? plan.generation : sha(plan));
@@ -1575,7 +1581,6 @@ for (const [parent, outcome] of [[taskId], [otherId], [taskId, 'scope'], [taskId
     equal(await owner(), lead.lead);
   }
   const defect = await read(promiseId), closed = { ...defect, state: 'closed', artifact };
-  await f.write(f.rev, defect, worker);
   await denied(f.write(f.rev, { ...defect, type: 'task' }, worker));
   await denied(f.write(f.rev, closed));
   await f.write(f.rev, { ...approval, declaration: task.declaration, defect: promiseId, artifact });
@@ -1584,5 +1589,6 @@ for (const [parent, outcome] of [[taskId], [otherId], [taskId, 'scope'], [taskId
   await f.write(revision, closed);
   await rejects(f.write(revision, { ...defect, type: 'task' }), /revision conflict/);
   await denied(f.write(f.rev, { ...closed, artifact: undefined }, worker));
-  deepEqual([f.rev, (await read(promiseId)).state, (await read(promiseId)).artifact], [revision + 1, 'closed', artifact]);
+  const saved = await read(promiseId);
+  deepEqual([f.rev, saved.state, saved.artifact], [revision + 1, 'closed', artifact]);
 });
