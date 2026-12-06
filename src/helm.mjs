@@ -51,8 +51,9 @@ const taskShape = { declaration: Boolean, state: state => states.includes(state)
 const questionShape = { opened: Number.isFinite, default: value => value !== undefined };
 const windowShape = { fresh: true, cycle: text,
   cycle_started_at: Number.isFinite, resets_at: Number.isFinite };
-const assignment = { session: text, generation: text, allocation: text };
-const abandoned = action => action.plan?.kind === 'retire' && !valid(assignment, action.plan);
+const assigned = (plan, { session, generation }) => text(session) && text(generation) &&
+  valid({ session, generation, allocation: text }, plan);
+const abandoned = ({ plan, input }) => plan?.kind === 'retire' && !assigned(plan, input ?? {});
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const oid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 const treeMatches = (snapshot, tree, measured = false) => snapshot?.tree === tree && (!measured || sha256(snapshot?.map));
@@ -321,8 +322,7 @@ async function hullProof(cwd, candidate, expected, result, declaration, signal) 
 async function authorize(task, rows, input, native) {
   if (input.kind === 'retire') {
     const { id, owner } = task, plan = await native.preservation(id, owner);
-    if (owner && valid({ ...assignment, task: id, owner }, plan) &&
-        plan.session === input.session && plan.generation === input.generation) return { ...plan, kind: 'retire' };
+    if (owner && valid({ task: id, owner }, plan) && assigned(plan, input)) return { ...plan, kind: 'retire' };
     return;
   }
   const review = rows.get(input.review);

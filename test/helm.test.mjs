@@ -431,33 +431,38 @@ const crashAfterSave = (_, phase) => { if (phase === 'directory-sync') throw Err
 const generation = { kind: 'retire', session: 'session', generation: 'g' }, retire = { input: generation };
 const resourcesFor = ids => ids.map(id => ({ task: taskId, owner: agent, id }));
 const retirePlan = resources => ({ ...generation, task: taskId, owner: agent, allocation: 'volume', stop: 'confirmed', reachable: true, work: 'saved', resources });
-for (const mode of ['empty', 'removed', 'legacy']) {
+for (const [mode, ...fields] of [['empty'], ['removed'], ['legacy', 'session', 'generation', 'allocation'], ['main', null]]) {
   cases['retire seal on replay ' + mode] = async ({ f, act, intent, native }) => {
     const plan = retirePlan(resourcesFor(mode === 'empty' ? [] : ['a', 'b']));
     let root = null, stopped, issued = 0;
     native.preservation = () => plan;
-    native.lookup = (_, step, id) => step ? mode !== 'legacy' || id === 'a' || null : root;
+    native.lookup = (_, step) => step ? true : root;
     native.retire = step => {
       if (step === 'stop') return stopped;
       equal(step, undefined);
       issued++;
     };
-    const run = () => act(generation);
-    f.host.cut = crashAfterSave;
+    const run = () => act(mode === 'main' ? { kind: 'retire' } : generation);
+    const { helm: main } = await import('data:text/javascript,' + encodeURIComponent(git('show', '39c7958cc7dfcb4222b6d948da24c14fe7137778:src/helm.mjs')));
+    f.host.open = (host, token) => main({ ...host, cut: crashAfterSave }, token);
     await rejects(run(), /restart/);
-    delete f.host.cut;
+    delete f.host.open;
     deepEqual(intent().plan, plan);
-    if (mode === 'legacy') {
+    if (fields.length) {
       const original = f.book, survivor = f.path + '.b';
       put(survivor, 'unsaved');
       plan.resources.shift();
-      for (const field of ['session', 'generation', 'allocation']) {
+      native.lookup = native.retire = () => { issued++; return null; };
+      for (const field of fields) {
         const book = structuredClone(original), [old] = book.rows[0].actions;
-        delete old.plan[field];
-        put(f.path, book);
+        if (field) {
+          delete old.plan[field];
+          put(f.path, book);
+        }
         equal(await act(generation, 'fresh'), undefined);
-        deepEqual(intent('fresh')?.plan, plan);
-        deepEqual([await run(), f.read(survivor), intent()], ['refused', 'unsaved', old]);
+        issued = 0;
+        deepEqual([intent('fresh')?.plan, await run(), issued, f.read(survivor), intent()],
+          [plan, 'refused', 0, 'unsaved', old]);
       }
       return;
     }
@@ -584,7 +589,7 @@ function fixture(initial = [task]) {
   const bind = (patch = {}, opener = host) => {
     const token = Symbol();
     leases.set(token, { ...lead, ...patch });
-    return { ...helm(opener, token), revoke: () => (host.revoke ?? (run => run()))(() => {
+    return { ...(host.open ?? helm)(opener, token), revoke: () => (host.revoke ?? (run => run()))(() => {
       leases.delete(token);
       version++;
     }) };
