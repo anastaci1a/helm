@@ -11,5 +11,5 @@
 - Synchronous `version()` orders authority, roster, policy and evidence. Reclaim staging at quiescence.
 - Coalesce refreshes. Revoke walks and clear samples under lock on cleanup and restart.
 - `submitOnce(binding, plan, condition, signal)` binds grant, digest and plan to durable keys. Fence authorization, intent, deadline and target.
-- Lookup null is absent, undefined unknown. Retirement requires confirmed stop, ownership and preservation.
+- Lookup null is absent, undefined unknown. Stop assigned generation. Allocator seals fenced, preserved release.
 - Cutover proves provider overlap/restart, deployment occupancy, peer progress and 7,000 ms low-load U-R4 parity.

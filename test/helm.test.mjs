@@ -30,17 +30,26 @@ function accept(path, state, clock, lock, receipt, binding, plan, { version, dea
   const read = file => JSON.parse(fs.readFileSync(file));
   const book = fs.openSync(path), identity = ({ dev, ino }) => [dev, ino], { key, grant, digest } = binding;
   const live = read(state), row = read(book).rows.find(row => row.id === key[2]);
-  const intent = row?.actions?.find(entry => entry.id === key[4]), step = key[6];
-  const target = step ? intent?.plan?.resources.find(item => item.id === step) : intent?.plan ?? intent?.input;
+  const intent = row?.actions?.find(entry => entry.id === key[4]), target = intent?.plan ?? intent?.input;
   if (!live.allow || live.version !== version || row?.hold || intent?.receipt ||
+      key[5] === 'stop' && !same(live.failed, intent.input.approval) ||
       !same([key.slice(0, 5), grant, digest, plan], [intent?.key, intent?.grant, intent?.digest, target])) return null;
   if (fs.existsSync(receipt)) return read(receipt);
-  const pending = receipt + '.tmp', stored = { ...binding, value: step ? true : 'done' };
+  const pending = receipt + '.tmp', stored = { ...binding, value: key[5] === 'stop' ? plan.generation :
+    plan.kind === 'retire' ? require('node:crypto').createHash('sha256').update(JSON.stringify(plan)).digest('hex') : 'done' };
   fs.writeFileSync(pending, JSON.stringify(stored), { flush: true });
   const fd = fs.openSync(lock);
   try {
     if (spawnSync('flock', ['-xn', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] }).status !== 0 ||
         !same(identity(fs.fstatSync(book)), identity(fs.statSync(path))) || read(clock) >= deadline) return null;
+    if (plan.kind === 'retire' && !key[5]) {
+      for (const { id } of plan.resources) {
+        const step = receipt + '.' + id;
+        if (fs.existsSync(step)) continue;
+        fs.writeFileSync(step, 'removed', { flag: 'wx', flush: true });
+        if (id === 'a') return null;
+      }
+    }
     fs.renameSync(pending, receipt);
     return stored;
   } finally {
@@ -101,25 +110,27 @@ const cases = {
     put(clock, Date.now());
     let lose, arrivals = 0;
     const twice = Promise.withResolvers();
-    const resources = ['a', 'b'].map(id => ({ id, owner: task.owner, task: taskId }));
+    const plan = retirePlan(resourcesFor(['a', 'b']));
+    const retry = { ...generation, approval: ['7', 'old'] };
     host.native = () => ({
       lookup: binding => fs.existsSync(receipt(binding)) ? f.read(receipt(binding)) : tag(binding, null),
-      preservation: binding => tag(binding, { task: taskId, owner: task.owner, stop: 'confirmed', reachable: true, work: 'clean', resources }),
+      preservation: binding => tag(binding, plan),
       async submitOnce(binding, plan, limits) {
         if (binding.key[4] === 'work' && lose) {
           if (++arrivals === 2) twice.resolve();
           await twice.promise;
         }
+        if (plan.kind === 'retire' && binding.key[5]) equal(binding.key[5], 'stop');
         const receipt = execute(binding, plan, limits);
         plan.enabled = false;
-        if (!lose) return receipt;
+        if (!lose || binding.key[5] === 'stop') return receipt;
         await receipt;
       },
     });
     const changed = { ...input };
     host.cut = (_, phase) => {
       changed.enabled = false;
-      if (phase === 'directory-sync') throw Error('restart');
+      crashAfterSave(_, phase);
     };
     await rejects(act(changed, 'work'), /restart/);
     await rejects(act(changed, 'work'), /action input changed/);
@@ -155,12 +166,20 @@ const cases = {
     equal(await act(input, 'work', replay), 'done');
     deepEqual([f.rev, intent('work').receipt, arrivals], [claimed + 4, 'done', 2]);
     lose = true;
-    equal(await act(retire.input, 'retire'), undefined);
-    const steps = resources.map(({ id }) => receipt({ key: [...intent('retire').key, 'remove', id] }));
-    deepEqual(steps.map(fs.existsSync), [true, false]);
-    lose = false;
-    equal(await act(retire.input, 'retire', replay), 'cleaned');
-    deepEqual(steps.map(file => f.read(file).value), [true, true]);
+    put(state, { ...f.read(state), failed: retry.approval });
+    equal(await act(retry, 'retire'), undefined);
+    const saved = intent('retire'), root = receipt(saved), sealed = sha(plan);
+    const successor = receipt({ key: [...saved.key, 'stop'] }), issued = identity(successor);
+    deepEqual(saved.plan, plan);
+    const leaves = plan.resources.map(({ id }) => root + '.' + id);
+    deepEqual(leaves.map(fs.existsSync), [true, false]);
+    equal(await act(retry, 'retire', replay), undefined);
+    deepEqual([leaves.map(fs.existsSync), identity(successor)], [[true, true], issued]);
+    equal(f.read(root).value, sealed);
+    host.native = () => ({ lookup: binding => f.read(receipt(binding)) });
+    equal(await act(retry, 'retire', replay), sealed);
+    host.native = () => { throw Error('settled'); };
+    equal(await act(retry, 'retire', replay), sealed);
   },
   'whole-reply capture, scoped references, HOLD and a protected operator hold': async ({ f, act, candidates }) => {
     await f.write(1, { id: promiseId, kind: 'promise', state: 'open' });
@@ -408,7 +427,46 @@ for (const [name, patch, declaration = {}, accepted = false] of [
   ['undeclared growth', { deltas: { ...hull.deltas, hull: { ...zero, total: 1 } } }],
   ['unmeasured base map', { base: { tree: baseTree } }],
 ]) test('Hull ' + (accepted ? 'accepts ' : 'refuses ') + name, () => equal(landingEvidence({ ...landing, ...declaration }, { ...hull, ...patch }, baseTree, hull.candidate.tree), accepted));
-const retire = { input: { kind: 'retire' } };
+const crashAfterSave = (_, phase) => { if (phase === 'directory-sync') throw Error('restart'); };
+const generation = { kind: 'retire', session: 'session', generation: 'g' }, retire = { input: generation };
+const resourcesFor = ids => ids.map(id => ({ task: taskId, owner: agent, id }));
+const retirePlan = resources => ({ ...generation, task: taskId, owner: agent, allocation: 'volume', stop: 'confirmed', reachable: true, work: 'saved', resources });
+for (const mode of ['empty', 'removed', 'legacy']) {
+  cases['retire seal on replay ' + mode] = async ({ f, act, intent, native }) => {
+    const plan = retirePlan(resourcesFor(mode === 'empty' ? [] : ['a', 'b']));
+    let root = null, stopped, issued = 0;
+    native.preservation = () => plan;
+    native.lookup = (_, step, id) => step ? mode !== 'legacy' || id === 'a' || null : root;
+    native.retire = step => {
+      if (step === 'stop') return stopped;
+      equal(step, undefined);
+      issued++;
+    };
+    const run = () => act(generation);
+    f.host.cut = crashAfterSave;
+    await rejects(run(), /restart/);
+    delete f.host.cut;
+    deepEqual(intent().plan, plan);
+    if (mode === 'legacy') {
+      const original = f.book, survivor = f.path + '.b';
+      put(survivor, 'unsaved');
+      plan.resources.shift();
+      for (const field of ['session', 'generation', 'allocation']) {
+        const book = structuredClone(original), [old] = book.rows[0].actions;
+        delete old.plan[field];
+        put(f.path, book);
+        equal(await act(generation, 'fresh'), undefined);
+        deepEqual(intent('fresh')?.plan, plan);
+        deepEqual([await run(), f.read(survivor), intent()], ['refused', 'unsaved', old]);
+      }
+      return;
+    }
+    for (stopped of ['wrong', plan.generation]) equal(await run(), undefined);
+    equal(issued, 1);
+    for (root of ['cleaned', sha('wrong')]) equal(await run(), undefined);
+    equal(intent().receipt, undefined);
+  };
+}
 const lifecycle = {
   'exact Hull and check receipts land': [[{}, result, 1, 'landed']],
   'moved target requires fresh approval and conditional update': [
@@ -428,11 +486,12 @@ const lifecycle = {
       [{ recover: true }, result, 1, 'landed']],
   'no-code close requires reviewed artifact hash': [undefined, hull.checker, artifact]
     .map(hash => [{ input: { kind: 'close', artifact: hash } }, ...(hash === artifact ? [artifact, 0, 'closed'] : [])]),
-  'unknown retirement stop keeps files': [[{ ...retire, stop: 'unknown' }]],
+  'unknown retirement stop keeps files': [[{ ...retire, stop: 'unknown' }, null]],
   'retirement requires reachable commits and preserved work': [
     [{ ...retire, reachable: false }], [{ ...retire, work: 'dirty' }],
-      [{ ...retire, work: 'saved' }, 'cleaned', 2]],
-  'execution-time stop becomes unknown after intent': [[{ ...retire, loseStop: true }]],
+      [{ ...retire, work: 'saved' }, 'retired', 2]],
+  'execution-time stop becomes unknown after intent': [[{ ...retire, loseStop: true }, null]],
+  'retire holds existing scratch with a foreign occupant': [[{ ...retire, occupied: true }]],
   'execution-time owner changes before second removal': [[{ ...retire, transfer: true }, 'refused', 1]],
 };
 for (const [name, trace] of entries(lifecycle)) cases[name] = async ({ f, act, intent, native, t }) => { const [[first]] = trace;
@@ -460,21 +519,34 @@ for (const [name, trace] of entries(lifecycle)) cases[name] = async ({ f, act, i
     }
     native.gate = sha => ({ sha: step.gateSha ?? sha, passed: ['unit'] });
     native.target = () => step.observed ?? target;
-    native.lookup = () => step.recover ? result : undefined;
-    native.preservation = async () => ({ task: taskId, owner: agent, stop: stop(), reachable: step.reachable ?? true,
-      work: step.work ?? 'clean', resources: entries(files).map(([id, owner]) => ({ id, owner, task: id === 'sibling' ? 'task:2' : taskId })) });
-    native.remove = async (_, resource) => { equal(intent().plan.kind, 'retire'); native.runs++;
-      if (stop() !== 'confirmed' || files[resource.id] !== resource.owner || resource.id === 'sibling') return false;
+    native.lookup = () => step.recover ? result : step.input?.kind === 'retire' ? null : undefined;
+    const calls = [];
+    native.preservation = () => ({ ...retirePlan(entries(files).map(([id, owner]) => ({ id, owner, task: id === 'sibling' ? 'task:2' : taskId }))),
+      stop: stop(), reachable: step.reachable ?? true, work: step.work ?? 'clean' });
+    const remove = resource => {
+      if (step.occupied) { calls.push('custody'); return false; }
+      if (step.work === 'dirty' || step.reachable === false || stop() !== 'confirmed' ||
+          files[resource.id] !== resource.owner || resource.id === 'sibling') return false;
       if (step.transfer) files.next = 'other';
+      native.runs++;
       return delete files[resource.id];
+    };
+    native.retire = (verb, plan) => {
+      calls.push(verb ?? 'release');
+      if (verb === 'stop') return stop() === 'confirmed' ? plan.generation : undefined;
+      if (verb === 'remove') return remove(plan);
+      const owned = plan.resources.filter(item => item.task === plan.task && item.owner === plan.owner);
+      return owned.every(remove) ? sha(plan) : 'refused';
     };
     native.effect = async effect => { target = step.race ?? target; if (target !== effect.expected) return 'refused';
       target = effect.result;
       return step.lost ? undefined : target;
       };
-    equal(await act({ kind: 'land', review: review.id, ...step.input }, step.action), receipt ?? undefined);
+    const observed = await act({ kind: 'land', review: review.id, ...step.input }, step.action);
+    deepEqual(observed, receipt === 'retired' ? sha(intent().plan) : receipt ?? undefined);
+    if (step.input?.kind === 'retire') deepEqual(calls, receipt === null ? ['stop'] : step.occupied ? ['stop', 'release', 'custody'] : ['stop', 'release']);
     if (receipt === null) equal(f.row.actions[0].receipt, undefined);
-    const owned = receipt === 'cleaned' ? [] : step.transfer ? ['next'] : ['owned', 'next'];
+    const owned = receipt === 'retired' ? [] : step.transfer ? ['next'] : ['owned', 'next'];
     deepEqual([f.row.state, native.runs, keys(files)], [state, effects, [...owned, 'foreign', 'sibling']]);
   }
 };
@@ -957,8 +1029,8 @@ for (const [name, prove] of entries(cases)) checkTest(name, async t => {
   f.host.native = () => ({
     ...fromEntries(['target', 'gate', 'preservation'].map(method =>
       [method, async (binding, ...args) => tag(binding, await native[method](...args.slice(0, -1)))])),
-    lookup: async binding => tag(binding, binding.key[5] ? null : await native.lookup(binding.key[4])),
-    submitOnce: async (binding, plan) => tag(binding, await (binding.key[5] ? native.remove : native.run)(binding.key[4], plan)),
+    lookup: async binding => tag(binding, await native.lookup(...binding.key.slice(4))),
+    submitOnce: async (binding, plan) => tag(binding, await (binding.key[5] || plan.kind === 'retire' ? native.retire(binding.key[5], plan) : native.run(binding.key[4], plan))),
   });
   if (!Object.hasOwn(lifecycle, name)) await f.enroll();
   if (admission) await f.write(1, approval);

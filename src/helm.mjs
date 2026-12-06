@@ -45,14 +45,14 @@ const ordered = (...values) => values.every((value, i) => Number.isFinite(value)
 const positive = value => Number.isFinite(value) && value > 0;
 const exhausted = window => window?.used_percent === 100;
 const may = (task, states) => !task.hold && states.includes(task.state);
-const owns = (id, owner, record) => record?.task === id && record.owner === owner;
 const valid = (shape, value) => Object.entries(shape).every(([key, rule]) =>
   typeof rule === 'function' ? rule(value?.[key]) : rule === value?.[key]);
 const taskShape = { declaration: Boolean, state: state => states.includes(state) };
 const questionShape = { opened: Number.isFinite, default: value => value !== undefined };
 const windowShape = { fresh: true, cycle: text,
   cycle_started_at: Number.isFinite, resets_at: Number.isFinite };
-const preservationShape = { stop: 'confirmed', reachable: true, work: work => ['clean', 'saved'].includes(work), resources: Array.isArray };
+const assignment = { session: text, generation: text, allocation: text };
+const abandoned = action => action.plan?.kind === 'retire' && !valid(assignment, action.plan);
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const oid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 const treeMatches = (snapshot, tree, measured = false) => snapshot?.tree === tree && (!measured || sha256(snapshot?.map));
@@ -318,29 +318,13 @@ async function hullProof(cwd, candidate, expected, result, declaration, signal) 
       landingEvidence(declaration, hull, await rev(expected + '^{commit}^{tree}'), await rev(result + '^{commit}^{tree}'));
   } catch { return false; }
 }
-async function preservation(task, native) {
-  const { id, owner } = task;
-  const proof = structuredClone(await native.preservation(id, owner));
-  if (owner && owns(id, owner, proof) && valid(preservationShape, proof)) {
-    const resources = proof.resources.filter(resource => owns(id, owner, resource));
-    const ids = new Set(resources.map(resource => resource.id));
-    if (ids.size === resources.length && [...ids].every(text)) return { ...proof, kind: 'retire', resources };
-  }
-}
-async function clean(task, native, intent) {
-  for (const resource of intent.plan.resources) {
-    const step = ['remove', resource.id];
-    let removed = await native.lookup(step);
-    if (removed === null) {
-      const current = await preservation(task, native);
-      removed = current?.resources.some(item => same(item, resource)) ? await native.submit(step, resource) : false;
-    }
-    if (removed !== true) return removed === false ? 'refused' : undefined;
-  }
-  return 'cleaned';
-}
 async function authorize(task, rows, input, native) {
-  if (input.kind === 'retire') return preservation(task, native);
+  if (input.kind === 'retire') {
+    const { id, owner } = task, plan = await native.preservation(id, owner);
+    if (owner && valid({ ...assignment, task: id, owner }, plan) &&
+        plan.session === input.session && plan.generation === input.generation) return { ...plan, kind: 'retire' };
+    return;
+  }
   const review = rows.get(input.review);
   if (task.state !== 'reviewed' || !approved(task, review)) return;
   const { declaration: d } = task;
@@ -876,7 +860,9 @@ export function helm(host, credential) {
       requireThat(action ? same(action.grant, grant) && (!action.key || same(action.key, key)) : actor.legacy === undefined);
       let intent = action ?? { id: actionId, key, grant, digest: inputHash, input: snapshot };
       requireThat(intent.digest === inputHash, 'action input changed');
-      if (intent.receipt != null) return intent.receipt;
+      if (abandoned(intent)) return 'refused';
+      const terminal = receipt => kind !== 'retire' || intent.plan && receipt === digest(intent.plan);
+      if (intent.receipt != null) return terminal(intent.receipt) ? intent.receipt : undefined;
       const adapter = host.native(actor);
       const call = async (method, step, ...args) => {
         await live();
@@ -890,11 +876,10 @@ export function helm(host, credential) {
         return call('submitOnce', step, structuredClone(plan), condition);
       };
       const native = { cwd, signal, target: ref => call('target', ['target', ref], ref),
-        gate: sha => call('gate', ['gate', sha], sha), preservation: (id, owner) => call('preservation', ['preservation'], id, owner),
-        lookup: step => call('lookup', step), submit };
+        gate: sha => call('gate', ['gate', sha], sha), preservation: (id, owner) => call('preservation', ['preservation'], id, owner) };
       const update = (entry, state = task.state) => save([{ ...task, state, actions: action ?
         actions.map(item => item === action ? entry : item) : [...actions, entry] }], kind === 'close');
-      if (protectedAction && actions.some(item => item !== action && item.plan != null && item.receipt == null)) return;
+      if (protectedAction && actions.some(item => item !== action && item.plan != null && item.receipt == null && !abandoned(item))) return;
       let receipt = action ? await call('lookup', []) : null;
       if (receipt === null) {
         if (task.hold) throw Error('work held');
@@ -909,10 +894,14 @@ export function helm(host, credential) {
           if (plan) intent = { ...intent, plan };
           await update(intent);
         }
-        if (kind === 'retire') { await barrier(); trace.retire = key; }
-        receipt = kind === 'retire' ? await clean(task, native, intent) : await submit([], intent.plan ?? intent.input);
+        if (kind === 'retire') {
+          await barrier(); trace.retire = key;
+          if (await submit(['stop'], plan) !== plan.generation) return;
+        }
+        receipt = await submit([], plan ?? intent.input);
       }
       if (receipt == null) return receipt;
+      if (!terminal(receipt)) return receipt === 'refused' ? receipt : undefined;
       const landed = kind === 'land' && receipt !== 'refused';
       if (landed && (receipt !== intent.plan.result || await native.target(intent.plan.ref) !== receipt)) return;
       return renew(async (_, current, reader) => {
