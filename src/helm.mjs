@@ -117,13 +117,13 @@ function spend(grants, runs, t, closed) {
   return total;
 }
 const bookGrants = rows => rows.flatMap(row =>
-  (row.shadow?.grants ?? Object.entries(row.shadow?.owned ?? {}).map(([id, { account, at, after }]) =>
-    ({ id, account, at, cut: { cursor: after } }))).map(grant => ({ ...grant, row })));
+  (row.shadow?.grants ?? Object.entries(row.shadow?.owned ?? {}).map(([id, { account, at, after, epoch }]) =>
+    ({ id, account, at, cut: { cursor: after, epoch } }))).map(grant => ({ ...grant, row })));
 function clock(bindings, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history, cut } = events?.result ?? {};
-  const observed = snapshot?.observed_at, dropped = cut?.dropped, first = +cut?.oldest?.seq || 1;
-  if (snapshot?.fresh !== true || snapshot.current !== true || !ordered(observed, now) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
+  const observed = snapshot?.observed_at, epoch = cut?.epoch, dropped = cut?.dropped, first = +cut?.oldest?.seq || 1;
+  if (!text(epoch) || snapshot?.fresh !== true || snapshot.current !== true || !ordered(observed, now) || now < previous.at || !valid({ gap: false, more: false }, events?.result) ||
       !Array.isArray(history) || (history.at(-1)?.seq ?? 0) !== cursor || !Array.isArray(sessions) || (dropped !== null && dropped?.through_seq !== first - 1) ||
       history.some((event, index) => event.seq !== index + first)) return;
   const grants = bindings.filter(grant => !grant.receipt);
@@ -139,7 +139,7 @@ function clock(bindings, task, previous, { state, events, now }) {
     roster.set(session.id, session);
   }
   const runs = incarnations(history, latest, observed);
-  if (!runs || !grants.every(({ cut }) => ordered(first - 1, cut?.cursor, cursor) && same(cut.event, mark(history, cut.cursor))) ||
+  if (!runs || !grants.every(({ cut }) => cut?.epoch === epoch && ordered(first - 1, cut.cursor, cursor) && same(cut.event, mark(history, cut.cursor))) ||
       ![...runs].every(([id, list]) => {
         const open = openRun(list), session = roster.get(id);
         return open ? session?.availability === 'running' && session.account_id === latest.get(id).account &&
@@ -149,7 +149,7 @@ function clock(bindings, task, previous, { state, events, now }) {
   const legacy = previous.owned && Object.values(previous.owned);
   if (legacy && ((spend(grants, runs, previous.at, true).get(task) ?? 0) < (previous.completed ?? 0) ||
       (spend(grants, runs, previous.at).get(task) ?? 0) < task.declaration.size - Math.min(...legacy.map(claim => claim.remaining)))) return;
-  return { runs, latest, roster, amounts: spend(grants, runs, now) };
+  return { epoch, runs, latest, roster, amounts: spend(grants, runs, now) };
 }
 const bookName = key => 'book-' + hash(key) + '.json';
 const bookNames = root => new Set(readdirSync(root).filter(name => /^book-.+\.json$/.test(name)));
@@ -295,7 +295,7 @@ function check(request, { book: { rows, records, stageOnce }, peers, actor, deci
   if (fresh) {
     const { events, cursor } = input.events.result, event = mark(events, cursor);
     grants.push({ id: request.id, account: request.account, binding, intent: request, revision: decision.revision,
-      at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { cursor, ...(event && { event }) } });
+      at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { epoch: model.epoch, cursor, ...(event && { event }) } });
   }
   const shadow = { at: now, grants, stop, ...(!grants.length && refused && { refused }) };
   if (!(request && recordRefusal(task, entries, shadow)) &&

@@ -221,6 +221,7 @@ const start = (at, id = 'a', source = 'startup') => [id, 'session_started', at, 
 const stop = (at, id = 'a', detail = { reason: 'prompt_input_exit' }) => [id, 'session_ended', at, detail];
 const a1 = start(110), history = [a1], closed = [a1, stop(120)], runA = [running('a', 110)];
 const request = (id = 'a', target = account) => ({ id, account: target, ...proof });
+const epoch = 'one';
 const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, name = 'seven_day', pricing, slots = 4, first = 1, cut, snapshot, page } = {}) => {
   const window = patch && { fresh: true, current: true, observed_at: now, cycle: 'week', cycle_started_at: 1, resets_at: 10000, used_percent: used, ...patch };
   const pace = { windows: { [name]: { baseline: used, gross: 0, edges: [used + 18.75, used + 25], until: 10000, cycle: 'week', ...pricing } } };
@@ -230,7 +231,7 @@ const observe = (now, sessions = [], journal = [], { used = 0, patch = {}, name 
     now, source, policy: { slots, stallSeconds: 20, accounts: fromEntries(accountIds.map(id => [id, pace])) },
     usage: { result: { accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { [name]: window } } })) } },
     state: { result: { snapshot: { observed_at: now, fresh: true, current: true, ...snapshot }, sessions } },
-    events: { result: { cursor: events.length + first - 1, gap: false, more: false, events, cut: { open_gaps: [], dropped: null, oldest: { seq: first }, ...cut }, ...page } },
+    events: { result: { cursor: events.length + first - 1, gap: false, more: false, events, cut: { epoch, open_gaps: [], dropped: null, oldest: { seq: first }, ...cut }, ...page } },
   };
 };
 const idle = (now, used, patch, first = 'turn_completed') => observe(now, [running('a', 110, account, 'idle')], [...history, ['a', first, 120], ['a', 'idle', 125]], { used, patch });
@@ -268,6 +269,7 @@ const traces = {
     { fresh: false }, { current: undefined }, { used_percent: 101 }, { used_percent: -1 }, { cycle: 1 }, { cycle: '' },
     { cycle_started_at: null }, { resets_at: '1000' }]
     .map(patch => [emptyAt({ patch }, 200), 'unknown-window', req]),
+  'an absent provider epoch cannot authorize a grant': [[emptyAt({ cut: { epoch: undefined } }), unknownClock, req]],
   'a rebuilt log past a grant cut refuses': [[endedAt(115, 114), 'admit', nextRequest],
     [endedAt(120, 113), noClock], [endedAt(121, 114), 'observed']],
   'an exhausted weekly window refuses': [[emptyAt({ used: 100 }), 'exhausted', req]],
@@ -306,6 +308,7 @@ const traces = {
     ...refusesClock(cutAt({ open_gaps: undefined }), cutAt({ dropped: 1 }))],
   'H2 requires every live grant mark in the retained prefix': [
     [observe(100, [], [prefixEvent], prefix), admitted, req],
+    [retained({ epoch: 'two' }), unknownClock, nextRequest],
     ...[null, { run_at: 1, through_seq: 4 }, 4, {}, { through_seq: 3 }, { through_seq: 5 }, { through_seq: '4' }].map((dropped, i) => [retained({ dropped }), i < 2 ? 'observed' : noClock]),
     [activeAt(131, { ...lostMark, cut: { dropped: { through_seq: 5 } } }), noClock],
     [activeAt(131, lostMark), noClock], ['dropped'],
@@ -1229,7 +1232,7 @@ function world(journal, now, until = now) {
   return observe(now, [...open].map(([id, from]) => from === null ? stoppedSession(id) : running(id, from)), seen);
 }
 const deniesTransition = (write, ...args) => rejects(write(...args), /requires an action receipt/);
-const legacyShadow = (...ids) => ({ at: 90, grants: ids.map(id => ({ id, account, at: 90, cut: { cursor: 0 } })), stop: null });
+const legacyShadow = (...ids) => ({ at: 90, grants: ids.map(id => ({ id, account, at: 90, cut: { epoch, cursor: 0 } })), stop: null });
 const pair = async peerTask => {
   const f = await enrolledFixture([shadowTask, otherTask, approval, foreign]);
   if (peerTask) await f.enroll([peerTask, approval], 1, peer);
@@ -1262,7 +1265,7 @@ async function play(journal, steps, last, mask, { slots, books, state } = {}) {
 const admitA = [100, 'a', 0], stopA = stop(130), admitB = [120, 'b', 1];
 const late = [...closed, [...start(125), 'claude', 505], [...stop(128), 'claude', 505]];
 const book = (at, cursor, completed, [after, remaining = 100, extra, granted = 100], row = shadowTask, size = 100) => ({ ...row, declaration: { ...row.declaration, size },
-  shadow: { at, cursor, completed, owned: { a: { account, at: granted, after, remaining, ...extra } } } });
+  shadow: { at, cursor, completed, owned: { a: { account, epoch, at: granted, after, remaining, ...extra } } } });
 const seeded = (history, now, expected, ...books) => [history, [], now, expected, { books }];
 const clockRows = {
   ...fromEntries(['landed', 'closed'].map(state => [state, [closed, [[130, 'b']], 130, [0, 0, reserved], { slots: 1, state }]])),
@@ -1275,6 +1278,7 @@ const clockRows = {
   'forward grant preserves spend across clock rollback': [late, [[500, 'a', 0], [130, null, 0, 600]], 600, [3, 0, noClock]],
   'forward grant fences its RID': [late, [[500, 'a', 0], [130, 'b', 1], [130, 'a', 1, 600]], 600, [3, 0, reserved]],
   'B-F1 a consistent replay is not charged twice': seeded([a1, stopA], 150, [20], book(135, 2, 20, [0, 80, { released: true }])),
+  'an unbound legacy cut holds': seeded(history, 150, [null], book(120, 1, 0, [0, 100, { epoch: undefined }])),
   'C-F2 a partial legacy history refuses': seeded(history, 150, [null], book(120, 5, 0, [5])),
   'D-F1 a seeded completed total above the replayed closed spend refuses': seeded([a1, stopA], 150, [null], book(135, 2, 50, [0, 50, { released: true }])),
   'a lost total above the replayed spend refuses': seeded(history, 150, [null], book(135, 1, 0, [0, 0])),
