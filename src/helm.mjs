@@ -224,10 +224,13 @@ const undecided = (reason, { stop = null, grants = [] } = {}) => ({ reason, spen
 const grantRecord = ({ row, ...grant }) => grant;
 const replayGrant = grant => ({ reason: 'existing-grant', grants: [grantRecord(grant)] });
 const dispatchRefused = reason => ({ reason, grants: [] });
-function check(request, { book, peers, actor, head: { decision } }, entries, input) {
-  const { rows, records, stageOnce } = book, task = rows.get(actor.task);
+function recordRefusal(task, entries, shadow = task?.shadow) {
+  if (task?.declaration.defects && !shadow?.refused && !bookGrants([{ shadow }]).length)
+    return entries.push({ ...task, shadow: { ...shadow, refused: true } });
+}
+function check(request, { book: { rows, records, stageOnce }, peers, actor, decision, task }, entries, input) {
   if (!task) return { reason: 'unknown-task' };
-  const previous = task.shadow ?? {};
+  const previous = task.shadow ?? {}, { refused } = previous;
   const hold = reason => undecided(reason, request ? { stop: previous.stop } : previous);
   if (!peers) return hold('unknown-clock');
   const bindings = bookGrants([...records, ...peers]), ids = Map.groupBy(bindings, grant => grant.id);
@@ -239,7 +242,10 @@ function check(request, { book, peers, actor, head: { decision } }, entries, inp
     const matches = ids.get(request.id);
     if (matches) {
       [retry] = matches;
-      if (matches.length !== 1 || retry.row !== task || retry.binding !== binding) return dispatchRefused('reservation');
+      if (matches.length !== 1 || retry.row !== task || retry.binding !== binding) {
+        recordRefusal(task, entries);
+        return dispatchRefused('reservation');
+      }
       if (retry.receipt) return replayGrant(retry);
     }
     if ([...ids].some(([id, grants]) => !text(id) || grants.length > 1)) return hold('unknown-clock');
@@ -247,8 +253,7 @@ function check(request, { book, peers, actor, head: { decision } }, entries, inp
       coverage: value => ['healthy', 'lost'].includes(value), queued: value => typeof value === 'boolean' }, decision))
       return hold('unknown-policy');
   }
-  if (!entries) return;
-  if (!input) return hold('unknown-policy');
+  if (!input) return input === undefined ? input : hold('unknown-policy');
   const { now, policy } = input, { size, accounts } = task.declaration;
   if (!positive(size)) return { reason: 'unknown-size' };
   const model = clock(bindings, task, previous, input);
@@ -292,10 +297,10 @@ function check(request, { book, peers, actor, head: { decision } }, entries, inp
     grants.push({ id: request.id, account: request.account, binding, intent: request, revision: decision.revision,
       at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { cursor, ...(event && { event }) } });
   }
-  const refused = !grants.length && (previous.refused || Boolean(request && task.declaration.defects));
-  const shadow = { at: now, grants, stop, ...(refused && { refused }) };
-  if (entries.length || (fresh || refused && !previous.refused || latest.size < occupied ||
-      stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)) entries.push({ ...task, shadow });
+  const shadow = { at: now, grants, stop, ...(!grants.length && refused && { refused }) };
+  if (!(request && recordRefusal(task, entries, shadow)) &&
+      (entries.length || (fresh || latest.size < occupied || stop !== (previous.stop ?? null) || !request) && !same(previous, shadow)))
+    entries.push({ ...task, shadow });
   if (retry) return admitted || retry.receipt ? replayGrant(retry) : dispatchRefused(verdict);
   return { reason: admitted ? 'admit' : verdict, underuse: verdict === 'underuse', spent, atSize: remaining === 0, stop,
     grants: request ? fresh ? grants.slice(-1) : [] : grants };
@@ -358,9 +363,9 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     const holder = records.findLast(task => task.kind === 'task' &&
       task.declaration.defects?.[actor.task]?.[id] === true) ?? rows.get(actor.task);
     if (holder.id === actor.task && row.owner && row.owner !== holder.owner) return row;
-    const { shadow } = holder;
-    const relinquished = holder.id !== actor.task && (shadow?.refused ||
-      shadow?.grants?.length && shadow.grants.every(grant => grant.receipt?.kind === 'no-effect')) ||
+    const { refused, grants } = holder.shadow ?? {};
+    const relinquished = holder.id !== actor.task && (refused ||
+      grants?.length && grants.every(grant => grant.receipt?.kind === 'no-effect')) ||
       ['closed', 'dropped'].includes(holder.state) ||
       holder.actions?.some(action => action.grant && action.plan?.kind === 'retire' && !abandoned(action));
     return { ...row, owner: relinquished ? actor.lead : holder.owner };
@@ -579,7 +584,7 @@ export function helm(host, credential) {
       }, Math.floor(deadline - performance.now()) - 1);
     });
     let result = await Promise.race([run(context), timeout]).catch(error => {
-      if (retries.includes(error) || error === diskOverrun || error === headChanged || error === planUnavailable) return error;
+      if (retries.includes(error) || error === headChanged) return error;
       if (verb === 'check' && error.message === conflict) return busy;
       throw error;
     }).finally(() => clearTimeout(timer));
@@ -748,31 +753,34 @@ export function helm(host, credential) {
     }),
     check: (id, request) => enter('check', context => {
       const frozen = structuredClone(request);
-      const attempt = () => edit('check', [id, frozen], async ([, request], book, actor, _live, { head, peers, fence, signal, authority }) => {
-        const view = { book, actor, head, peers: await peers() }, early = check(request, view);
-        if (early) return early;
-        const { decision } = head, { policy } = bootstrap(root, decision.cut, decision.roster);
-        const observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal, structuredClone(decision)));
-        const input = sha256(decision.revision) && observed?.revision === decision.revision && { ...observed, policy };
-        const entries = [], result = check(request, view, entries, input);
-        const admitted = result.reason === 'admit', pending = result.reason === 'existing-grant' && !result.grants[0].receipt;
-        const plan = (admitted || pending) && input.source.plan;
-        if (admitted || pending) await fence(() => {
-          const reason = (admitted || plan) && workspaceDisk(disk, diskRoot, source);
-          if (plan) {
-            let position;
-            try { position = authority.planHead(); } catch {}
-            if (!same(position, plan.head)) throw planUnavailable;
-          }
-          return reason;
-        }, !entries.length);
+      const attempt = (refusal, retried) => edit('check', [id, frozen], async ([, request], book, actor, _live, { head: { decision }, peers, fence, signal, authority }) => {
+        const entries = [], view = { book, actor, decision, task: book.rows.get(id), peers: await peers() };
+        let result = refusal ?? check(request, view, entries);
+        if (refusal) recordRefusal(view.task, entries);
+        if (!result) {
+          const { policy } = bootstrap(root, decision.cut, decision.roster);
+          const observed = structuredClone(await host.observe(structuredClone(actor), structuredClone(request), signal, structuredClone(decision)));
+          const input = sha256(decision.revision) && observed?.revision === decision.revision && { ...observed, policy };
+          result = check(request, view, entries, input);
+          const admitted = result.reason === 'admit', pending = result.reason === 'existing-grant' && !result.grants[0].receipt;
+          if (admitted || pending) await fence(() => {
+            const { plan } = input.source, reason = (admitted || plan) && workspaceDisk(disk, diskRoot, source);
+            if (plan) {
+              let position;
+              try { position = authority.planHead(); } catch {}
+              if (!same(position, plan.head)) throw planUnavailable;
+            }
+            return reason;
+          }, !entries.length);
+        }
         if (entries.length) await book.save(entries);
         return result;
-      }, context);
-      return attempt().catch(error => {
-        if (error !== headChanged && error.message !== conflict) throw error;
-        return attempt();
+      }, context).catch(error => {
+        if (error === diskOverrun || error === planUnavailable) return attempt(error, retried);
+        if (!retried && (error === headChanged || error.message === conflict)) return attempt(refusal, true);
+        throw error;
       });
+      return attempt();
     }),
     expire: (id, now) => transaction('expire', [id, now], ([id, now], { rows, save }, actor) => {
       requireThat(id === actor.action && Number.isFinite(now) && now === actor.now);

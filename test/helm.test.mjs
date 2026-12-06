@@ -1523,28 +1523,27 @@ checkTest('a missing event provider cannot match an account prefix', async () =>
 for (const [parent, outcome] of [[taskId], [otherId], [taskId, 'scope'], [taskId, 'no-effect']]) checkTest('defect custody ' + (outcome ?? parent), async () => {
   const f = fixture(), plan = retirePlan([]), launch = { ...lead, ...onOther, worker: 'next' };
   await f.enroll([task, { kind: 'promise', type: 'defect', state: 'open', id: promiseId, parent: taskId, owner: agent }], 1, launch);
+  const { read } = f.bind(), owner = async () => (await read(promiseId)).owner;
   f.host.native = () => ({ preservation: b => tag(b, plan), submitOnce: async b => {
-    equal((await f.bind().read(promiseId)).owner, lead.lead);
+    equal(await owner(), lead.lead);
     return tag(b, b.key[5] ? plan.generation : sha(plan));
   } });
   equal(await f.act(generation), sha(plan));
   const declaration = { ...otherTask.declaration, defects: { [parent]: { [promiseId]: true } } };
   await f.write(f.rev, { ...otherTask, state: 'declared', owner: launch.worker, declaration }, launch);
-  const readOwner = () => f.bind().read(promiseId);
-  equal((await readOwner()).owner, parent === taskId ? launch.worker : lead.lead);
+  equal(await owner(), parent === taskId ? launch.worker : lead.lead);
   if (outcome) {
-    if (outcome === 'no-effect') await f.write(f.rev, { ...foreign, declaration }, launch);
+    if (outcome !== 'scope') await f.write(f.rev, { ...foreign, declaration }, launch);
     const { reason, grants } = await f.check(firstObservation, req, launch);
     if (outcome === 'scope') deepEqual([reason, grants], [outcome, []]);
     else {
       equal(reason, 'admit');
-      equal((await readOwner()).owner, launch.worker);
+      equal(await owner(), launch.worker);
       const proof = { kind: outcome, fenced: true };
       const settled = await f.check(dispositionAt(firstObservation, grants[0], proof), null, launch);
       deepEqual(settled.grants[0].receipt, { binding: grants[0].binding, ...proof });
     }
-    equal((await readOwner()).owner, lead.lead);
+    equal(await owner(), lead.lead);
   }
-  const row = await readOwner();
-  await f.write(f.rev, { ...row, state: 'closed' });
+  await f.write(f.rev, { ...await read(promiseId), state: 'closed' });
 });
