@@ -843,8 +843,9 @@ diskTest('invalid calls and rotation', async (f, t) => {
   equal(f.bytes, bytes);
 });
 diskTest('promise deadline and recurring close', async (f, { mock: { timers } }) => {
-  const bytes = f.bytes, promise = { id: promiseId, kind: 'promise', state: 'open', every: 10, deadline: 10 };
+  const bytes = f.bytes, promise = { id: promiseId, kind: 'promise', state: 'open', every: 10, deadline: 10 }, seen = [];
   const write = () => f.write(f.rev, promise);
+  f.host.trace = (...entry) => seen.push(entry);
   await withDiskLock(f, () => rejects(write(), /book busy; retry/));
   f.host.beforeWrite = () => timers.tick(300);
   await rejects(write(), /deadline expired; retry/);
@@ -854,9 +855,12 @@ diskTest('promise deadline and recurring close', async (f, { mock: { timers } })
   equal(f.book.rows.filter(row => row.id === promiseId).length, 1);
   const close = f.bind({ now: 21 }), closed = { ...promise, state: 'closed' }, next = 'promise:next';
   await rejects(close.write(f.rev, closed), /invalid recurrence/);
+  f.host.cut = (_, step) => step === 'rename' && timers.tick(300);
   const revision = await close.write(f.rev, closed, next);
   deepEqual(f.book.rows.slice(-2).map(row => [row.id, row.state, row.deadline, row.revision]),
     [[promiseId, 'closed', 10, revision], [next, 'open', 30, revision]]);
+  deepEqual(seen, [{ disposition: 'book busy', late: false, elapsed: 0 }, { disposition: 'deadline expired', late: true, elapsed: 300 },
+    { late: true, elapsed: 300 }].map(trace => ['write', trace]));
 });
 const otherId = 'task:other', otherTask = { ...shadowTask, id: otherId }, foreign = { ...approval, parent: otherId }, onOther = { task: otherId };
 checkTest('same-task approval required to admit', async t => {
