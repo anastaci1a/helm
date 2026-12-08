@@ -758,7 +758,7 @@ checkTest('sealed plan CHANGES writer and isolated dispatch', async () => {
     [order.toSpliced(2, 0, 'head'), 'admit', [request.id], ['legacy', request.id]]);
   for (const id of [request.id, 'next']) await denied(2, { ...request, id });
 });
-const held = [unknownDisk, 0], granted = ['admit', 1], refused = [overCap, 0];
+const held = [unknownDisk, 0], contended = ['unknown-book', 0], overdue = ['unknown-deadline', 0], granted = ['admit', 1], refused = [overCap, 0];
 const diskTest = (name, prove) => { cases['H6 disk ' + name] = ({ f, t }) => prove(f, t); };
 const lockPath = f => f.host.root + '/helm.lock';
 const flock = (f, fd, path = lockPath(f)) => childProcess.spawnSync('flock', fd === undefined ? ['-n', path, 'true'] :
@@ -803,12 +803,21 @@ for (const sample of [null, diskSample]) diskTest('contended ' + Boolean(sample)
   f.slot.sample = sample;
   await withDiskLock(f, async () => {
     const start = performance.now();
-    deepEqual(await launch(f), held);
+    deepEqual(await launch(f), contended);
     equal(performance.now() - start <= 500, true);
   });
   equal(flock(f), 0);
   f.slot.sample = diskSample;
   deepEqual(await launch(f), granted);
+});
+
+diskTest('lock window opens at the hold', async (f, t) => {
+  for (const [owner, key, expected] of [[f.host, 'version', overdue], [f.host.disk, 'read', overdue], [childProcess, 'spawn', granted]]) {
+    const real = owner[key];
+    t.mock.method(owner, key, (...args) => { t.mock.timers.tick(23); return real(...args); });
+    syncBuiltinESMExports();
+    try { deepEqual(await launch(f), expected); } finally { unmock(t); }
+  }
 });
 
 for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded ' + hook, async (f, t) => {
@@ -832,7 +841,7 @@ for (const hook of ['observe', 'beforeWrite', 'authenticate']) diskTest('bounded
     return stall(value, active);
   };
   const start = Date.now();
-  deepEqual([await launch(f), Date.now() - start, signal?.aborted], [held, 500, true]);
+  deepEqual([await launch(f), Date.now() - start, signal?.aborted], [overdue, 500, true]);
   equal(flock(f), 0);
   if (hook === 'observe') {
     deepEqual([await launch(f, nextRequest), calls], [held, 1]);
@@ -1033,7 +1042,7 @@ checkTest('legacy action uses only a certified original namespace', async () => 
 const cached = { ...resultHold, correction: null }, order = ['write', 'file-sync', 'rename', 'directory-sync'];
 const cuts = [['write', false], ['file-sync', false], ['rename', false], ['rename', true], ['directory-sync', true], ['failed-sync', true]];
 for (const [name, expected, deadline] of [
-  ['expiry', held], ['high', refused], ['default', held, 500], ['inherited', held, 10], ['late', granted, 500],
+  ['expiry', held], ['high', refused], ['default', overdue, 500], ['inherited', overdue, 10], ['late', granted, 500],
 ]) diskTest('cut ' + name, async (f, t) => {
   const { slot, host } = f, late = name === 'late';
   const { timers } = t.mock;

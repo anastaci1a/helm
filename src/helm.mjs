@@ -19,12 +19,11 @@ async function locked(path, identity, run, signal) {
   try {
     const stat = fstatSync(fd);
     requireThat((worker ? stat.isDirectory() : regular(stat)) && same(identity, fileIdentity(stat)), 'host lock replaced');
-    // Reserve 2 ms for rename and unlock.
-    const until = performance.now() + 23;
     const child = spawn('flock', ['-xn', '-E', '75', '3'], { signal, stdio: ['ignore', 'ignore', 'ignore', fd] });
     [status] = await once(child, 'exit').catch(error => { throw signal?.aborted ? expired : error; });
     if (signal?.aborted) throw expired;
-    if (status === 0) return worker ? () => closeSync(fd) : run(until);
+    // Reserve 2 ms for rename and unlock.
+    if (status === 0) return worker ? () => closeSync(fd) : run(performance.now() + 23);
     requireThat(status === 75, 'host lock unavailable');
     if (!worker) throw busy;
   } finally {
@@ -616,7 +615,7 @@ export function helm(host, credential) {
         try { await disk?.refresh?.(); } catch {}
       });
       if (result === headChanged) return undecided('unknown-policy');
-      if (trace.disposition) return { reason: unknownHost.description };
+      if (trace.disposition) return { reason: result === expired ? 'unknown-deadline' : result === busy ? 'unknown-book' : result.description };
       if (typeof result === 'symbol') return { reason: result.description };
       if (result.reason === 'admit' && (late || trace.syncError)) result.trace = { ...trace, late };
     }
@@ -677,7 +676,7 @@ export function helm(host, credential) {
         if (!same(head, { owners, decision, names: bookNames(root) })) throw headChanged;
       }
       for (const [file, pin] of pins) {
-        if (performance.now() >= until) throw busy;
+        if (performance.now() >= until) throw expired;
         requireThat(same(inode(file), pin?.identity), conflict);
       }
     };
@@ -696,7 +695,7 @@ export function helm(host, credential) {
         verify(until);
         const reason = gate?.();
         timely();
-        if (performance.now() >= until) throw busy;
+        if (performance.now() >= until) throw expired;
         if (reason) throw reason;
         run?.();
       }, signal);
