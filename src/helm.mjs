@@ -7,9 +7,9 @@ import {
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual as same, promisify } from 'node:util';
-const closedWindow = Symbol('unknown-window'), diskOverrun = Symbol('disk.cap');
+const unknownHost = Symbol('unknown-host'), diskOverrun = Symbol('disk.cap');
 const expired = Symbol('deadline expired'), busy = Symbol('book busy');
-const retries = [expired, busy, closedWindow], conflict = 'revision conflict', unavailable = { unavailable: true };
+const retries = [expired, busy, unknownHost], conflict = 'revision conflict', unavailable = { unavailable: true };
 const budgets = { write: 300, expire: 300, hold: 300, release: 300, read: 500, check: 500, stop: 500, judge: 1000, act: 1000 };
 async function locked(path, identity, run, signal) {
   if (signal?.aborted) throw expired;
@@ -485,7 +485,7 @@ function workspaceDisk(disk, root, source) {
         ordered(0, sample.startedAt, sample.finishedAt, now) && sample.finishedAt - sample.startedAt < 45 &&
         now - sample.startedAt < 180) return sample.bytes > 50 * 2 ** 30 ? diskOverrun : undefined;
   } catch {}
-  return closedWindow;
+  return unknownHost;
 }
 const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
 const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => Object.hasOwn(windowSeconds, name) && fields(row, pace)) };
@@ -612,7 +612,7 @@ export function helm(host, credential) {
         try { await disk?.refresh?.(); } catch {}
       });
       if (result === headChanged) return undecided('unknown-policy');
-      if (trace.disposition) return { reason: closedWindow.description };
+      if (trace.disposition) return { reason: unknownHost.description };
       if (typeof result === 'symbol') return { reason: result.description };
       if (result.reason === 'admit' && (late || trace.syncError)) result.trace = { ...trace, late };
     }
@@ -633,7 +633,7 @@ export function helm(host, credential) {
     const { signal, timely, trace } = context;
     timely();
     const snapshot = structuredClone(input), version = host.version?.(), pins = new Map();
-    if (!text(version) && !integer(version)) throw closedWindow;
+    if (!text(version) && !integer(version)) throw unknownHost;
     const authenticate = () => host.authenticate(credential, signal);
     const actor = structuredClone(await authenticate());
     timely();
@@ -731,10 +731,10 @@ export function helm(host, credential) {
         peers: () => peerBooks(root, registrations, ownerKey, load, head.names),
         fence: (check, idle) => { gate = check; if (idle) return boundary(); },
         barrier: async () => {
-          if (durable === false) throw closedWindow;
+          if (durable === false) throw unknownHost;
           try { if (!durable) await syncFd(rootFd); } catch (error) {
             trace.syncError = error.message;
-            throw closedWindow;
+            throw unknownHost;
           }
           durable = true;
           await live();
@@ -775,7 +775,7 @@ export function helm(host, credential) {
           const slot = join(root, 'observe.lock');
           mkdirSync(slot, { recursive: true, mode: 0o700 });
           const release = await locked(slot, inode(slot));
-          if (!release) throw closedWindow;
+          if (!release) throw unknownHost;
           let observed;
           try {
             context.timely();

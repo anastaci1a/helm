@@ -383,7 +383,7 @@ const diskCap = 50 * 2 ** 30;
 const diskSample = { source: 'allocated', root: '/workspace', boot: 'boot', complete: true, startedAt: 0, finishedAt: 1, bytes: diskCap };
 
 const low = 42_920_000_000, high = 56_010_000_000;
-const unknownDisk = 'unknown-window', overCap = 'disk.cap';
+const unknownDisk = 'unknown-host', overCap = 'disk.cap';
 for (const [reason, now, samples] of [
   [unknownDisk, 1, [null, { complete: false }, { finishedAt: 2 }, ...[-1, 0.5].map(bytes => ({ bytes })),
     ...['root', 'source', 'boot'].map(key => ({ [key]: 'wrong' }))]],
@@ -654,9 +654,19 @@ for (const [name, span] of [['seven_day', 604800], ['five_hour', 18000]]) {
     const f = await approvedFixture({ ...shadowTask.declaration, accounts: { [account]: [name] } });
     const patch = { starts_on_first_use: true, observed_at: 100, resets_at: 100 + offset };
     const input = emptyAt({ name, used: 5, patch }, 100 + lag);
-    deepEqual(await launch(f, req, input), offset === span ? granted : held);
+    deepEqual(await launch(f, req, input), offset === span ? granted : ['unknown-window', 0]);
   });
 }
+// claude:work as sessionsation reported it on 2026-12-08 00:05 ET.
+for (const [name, span, used] of [['seven_day', 604800, 1], ['five_hour', 18000, 4]]) checkTest(name + ' captured fresh meter', async () => {
+  const f = await approvedFixture({ ...shadowTask.declaration, accounts: { [account]: [name] } });
+  const cycle_started_at = 1796698800, resets_at = cycle_started_at + span, { version } = f.host;
+  const input = emptyAt({ name, used, patch: { observed_at: 1796706354, cycle_started_at, resets_at }, pricing: { until: resets_at } }, 1796706383);
+  delete f.host.version;
+  deepEqual(await launch(f, req, input), held);
+  f.host.version = version;
+  deepEqual(await launch(f, req, input), granted);
+});
 const planHead = position => ({ writer: 'protected LEAD', position });
 const review = hash('review'), findings = [[review, 0], [review, 1]];
 const changesSeal = ['plan', 'D', artifact, 'R', review, 'CHANGES', findings];
