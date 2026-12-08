@@ -180,7 +180,7 @@ function planMatches(plan, actor, brief, scope) {
     scope === digest([scopeOf(actor), hash(brief), seal, positions]);
 }
 function admission(task, rows, { now, pricedAt = now, request: { account, scope, brief }, actor, source, policy, queueEligible }, head,
-  occupied, remaining, windows, session) {
+  occupied, remaining, windows, session, running) {
   const { declaration } = task;
   if (!may(task, ['declared', 'running'])) return 'held';
   if (!approved(task, rows.get(source?.approval)) || !declaration.scope || !same(scope, declaration.scope)) return 'scope';
@@ -204,17 +204,18 @@ function admission(task, rows, { now, pricedAt = now, request: { account, scope,
     const horizon = pace.until - now;
     if (horizon <= 0) return 'unknown-policy';
     const [low, high, quota, lowerError, upperError] = pace.edges;
+    const charge = ([rate, left]) => rate * Math.min(horizon, left) / 3600;
+    const gross = pace.gross ?? [...running].reduce((sum, [row, pair]) => sum + (row !== task && charge(pair)), 0), own = charge([rate, remaining]);
+    if (!ordered(0, gross)) return 'unknown-policy';
     if (quota !== undefined) {
-      const projected = (window.used_percent - pace.baseline) + pace.gross + rate * (Math.min(horizon, remaining) / 3600);
-      const bp = error => {
-        const value = (projected + error) / quota * 10000;
-        return Math.sign(value) * Math.round(Math.abs(value));
-      };
-      if (bp(upperError) > high) return 'pacing';
-      underuse ||= bp(lowerError) < low;
+      const spent = window.used_percent - pace.baseline, projected = spent + gross + own;
+      const bp = value => Math.sign(value) * Math.round(Math.abs(value) / quota * 10000);
+      // An idle account with quota left always admits one launch.
+      if (bp((pace.gross === undefined && !running.size ? spent : projected) + upperError) > high) return 'pacing';
+      underuse ||= bp(projected + lowerError) < low;
       continue;
     }
-    const cost = window.used_percent + pace.gross + Math.min(horizon, remaining) * rate / 3600;
+    const cost = window.used_percent + gross + own;
     if (cost > high) return 'pacing';
     underuse ||= cost < low;
   }
@@ -264,7 +265,8 @@ function check(request, { book: { rows, records, stageOnce }, peers, actor, deci
   }
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));
   const kept = bindings.filter(grant => grant.row === task);
-  const spent = kept.reduce((sum, grant) => sum + (grant.spent ?? amounts.get(grant) ?? 0), amounts.get(task) ?? 0);
+  const spentBy = row => bindings.reduce((sum, grant) => sum + (grant.row === row && (grant.spent ?? amounts.get(grant)) || 0), amounts.get(row) ?? 0);
+  const spent = spentBy(task);
   const remaining = Math.max(0, size - spent);
   const occupied = latest.size;
   const dispositions = input.dispositions;
@@ -282,7 +284,9 @@ function check(request, { book: { rows, records, stageOnce }, peers, actor, deci
   const depleted = own.some(grant => [...windows(grant.account).values()].some(exhausted));
   const stop = previous.stop ?? (spent >= 2 * size ? 'twice-size' : depleted ? 'exhausted' : null);
   const verdict = request && !retry?.receipt ? stop ? 'stop-pending' : admission(task, rows, { ...input, request, actor }, decision,
-    latest.size - (retry ? 1 : 0), remaining, windows(request.account), roster.get(request.id)) : 'observed';
+    latest.size - (retry ? 1 : 0), remaining, windows(request.account), roster.get(request.id),
+    new Map([...latest.values()].filter(grant => grant !== retry && grant.account === request.account)
+      .map(({ row, row: { declaration: { rateReview, size } } }) => [row, [rateReview?.rate, size - spentBy(row) % size]]))) : 'observed';
   const admitted = verdict === 'admit' || verdict === 'underuse', fresh = admitted && !retry;
   for (const { id, account } of own) {
     const at = openRun(runs.get(id))?.idle, session = roster.get(id);
@@ -487,7 +491,7 @@ function workspaceDisk(disk, root, source) {
   } catch {}
   return unknownHost;
 }
-const pace = { baseline: value => ordered(0, value, 100), gross: value => ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
+const pace = { baseline: value => ordered(0, value, 100), gross: value => value === undefined || ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
 const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => Object.hasOwn(windowSeconds, name) && fields(row, pace)) };
 const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
   accounts: value => plain(value) && Object.entries(value).every(([id, row]) => /^[\w-]+:[\w-]+$/.test(id) && fields(row, accountPolicy)) };

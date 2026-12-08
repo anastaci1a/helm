@@ -376,6 +376,8 @@ for (const [band, edges, rows, pricing] of [
   ['prior under', [8000, 9500, 100, -2, -2], [[80.99499, admitted], [80.995], [80.99501]]],
   ['misordered errors', [7500, 9000, 100, -15, 15], [[77, paced]]],
   ['quota, baseline, gross and horizon', [7500, 9000, 50, 0, 0], [[48.5], [48.625, paced]], { baseline: 10, gross: 4, until: 125 }],
+  ['lone hard bound', [0, 0.5], [[0, paced]], { gross: undefined }],
+  ['lone quota', weeklyEdges, [[74.5], [90.5, paced]], { gross: undefined }],
 ]) for (const [used, expected = balanced] of rows)
   traces['A3 ' + band + ' ' + used] = [[emptyAt({ used, pricing: { baseline: 0, until: 110, edges, ...pricing } }), expected, req]];
 
@@ -666,6 +668,20 @@ for (const [name, span, used] of [['seven_day', 604800, 1], ['five_hour', 18000,
   deepEqual(await launch(f, req, input), held);
   f.host.version = version;
   deepEqual(await launch(f, req, input), granted);
+});
+checkTest('p-1208-034315-24405 the running set prices the band', async () => {
+  const declaration = { ...shadowTask.declaration, size: 7200, rateReview: { id: 'bound', rate: 1.2 } };
+  const rows = [shadowTask, approval, otherTask, foreign].map(row => ({ ...row, declaration }));
+  const t = 1796706399, live = [running('a', t)], x = ['x', , onOther];
+  const input = (used, now = t, sessions, gross) => observe(now, sessions, sessions && [start(t)],
+    { used, patch: { resets_at: 1797303600 }, pricing: { gross, baseline: 1, until: 1796727600, edges: [7500, 10500, 3.397, 1, -1] } });
+  const at = async (f, used = 1, to = [], ...rest) => (await f.check(input(used, ...rest), request(...to), to[2])).reason;
+  const f = await enrolledFixture(rows), g = await enrolledFixture(rows);
+  deepEqual([await at(f, 1, [], t, undefined, 2.92), await at(f), await at(f, 4), await at(f, 1, ['b']), await at(f, 1, x, t + 3600, live),
+    await at(f, 2.5, x, t + 10800, live), await at(g), await at(g, 4, ['c', alternate]), await at(g, 1, x),
+    (await g.check(dispositionAt(input(), g.row.shadow.grants[0], { kind: 'terminal' })), await at(g, 1, x)),
+    await at(await enrolledFixture([...rows, { ...task, id: 'task:z', shadow: legacyShadow('z') }]))],
+  ['pacing', 'admit', replayed, 'admit', 'admit', 'pacing', 'admit', 'admit', 'pacing', 'admit', unknownPolicy]);
 });
 const planHead = position => ({ writer: 'protected LEAD', position });
 const review = hash('review'), findings = [[review, 0], [review, 1]];
