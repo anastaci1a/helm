@@ -342,8 +342,10 @@ async function authorize(task, rows, input, native) {
   return { kind: 'land', ref: d.ref, expected, result };
 }
 const boundTask = row => row.kind === 'task' ? row.id : row.parent;
+const settled = row => row?.kind === 'question' && ['answered', 'expired'].includes(row.state);
 const recordIdentity = row => text(row?.id) && text(row.kind) && row.id.length <= 120 &&
-  row.id.match(reference)?.[0] === row.id && row.id.startsWith(row.kind + ':');
+  row.id.match(reference)?.[0] === row.id && row.id.startsWith(row.kind + ':') &&
+  (row.kind !== 'question' || settled(row) === (row.resolution !== undefined));
 const protectedFields = ['actions', 'shadow', 'judgments', 'holder', 'approver'];
 function rowBook({ rows: records, revision, owner }, actor, publish) {
   const owned = row => boundTask(row) === actor.task;
@@ -400,6 +402,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     const approver = signed ? actor.subject : undefined;
     requireThat(signed ? ['lead', 'reviewer'].includes(actor.role) && actor.approval === digest([expected, row]) &&
       approved(root, { ...row, approver }) : actor.role !== 'reviewer' && !prior?.approver, 'approval requires a bound signer');
+    requireThat(!settled(prior) && (!settled(row) || row.state === 'answered' && actor.role === 'lead'));
     if (row.kind === 'question' && !valid(questionShape, row)) throw Error('question needs opening time and default');
     if (prior?.kind === 'question') requireThat(row.opened === prior.opened && same(row.default, prior.default) &&
       (row.deadline === prior.deadline || row.deadline > (prior.deadline ?? prior.opened + 1800000)), 'question terms are frozen');
@@ -903,6 +906,11 @@ export function helm(host, credential) {
       const task = rows.get(id);
       requireThat(task?.kind === 'task', 'task unavailable');
       const actions = task.actions ?? [], action = actions.find(action => action.id === actionId);
+      if (kind === 'work' && snapshot.question !== undefined) {
+        const question = rows.get(snapshot.question);
+        requireThat(settled(question));
+        snapshot.choice = question.resolution;
+      }
       const key = [...scopeOf(actor), 'act', actionId], inputHash = digest(snapshot);
       const grant = [issuer, actor.worker, kind, actor.turn, actor.grant, actor.legacy ?? null];
       requireThat(!replay || action);

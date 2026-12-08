@@ -76,6 +76,7 @@ const cases = {
       [questionId, 1, 1800000]]) await denied(bind({ action, now: at }).expire(questionId, now));
     for (const [now, revision] of [[1799999, undefined], [1800000, 3]]) equal(await bind({ action: questionId, now }).expire(questionId, now), revision);
     deepEqual(f.book.rows.map((row, index) => index ? [row.state, row.resolution] : row), [{ ...task, revision: 1 }, ['expired', 'continue']]);
+    await denied(write(3, { ...question, state: 'answered', resolution: 'pause' }));
     const overQuota = emptyAt().policy.accounts;
     overQuota[account].windows.seven_day.quota = 101;
     for (const patch of [{ slots: 0 }, { stallSeconds: 0.5 }, { accounts: overQuota }]) await rejects(f.check({ ...firstObservation, policy: { ...firstObservation.policy, ...patch } }, null), invalidPolicy);
@@ -86,6 +87,19 @@ const cases = {
     await write(4, { ...approval, declaration: proof, result: 'r' });
     equal(f.row.state, 'reviewed');
     await rejects(write(5, { ...approval, state: 'open' }, worker), /bound signer/);
+  },
+  'mid-turn answer governs work': async ({ f: { write, bind, act }, native }) => {
+    const answer = { ...question, state: 'answered', resolution: 'pause' }, work = { kind: 'work', question: questionId, choice: question.default };
+    await write(1, question);
+    await denied(act(work, 'action', worker));
+    for (const row of [{ ...question, resolution: 'pause' }, { ...question, state: 'answered' }]) await rejects(write(2, row), /invalid record identity/);
+    for (const [row, patch] of [[answer, worker], [{ ...question, state: 'expired', resolution: question.default }]]) await denied(write(2, row, patch));
+    await write(2, answer);
+    await denied(write(3, question));
+    await denied(write(3, { ...answer, resolution: question.default }));
+    equal(await bind({ now: 1800000, action: questionId }).expire(questionId, 1800000), undefined);
+    native.effect = plan => plan.choice;
+    equal(await act(work, 'action', worker), answer.resolution);
   },
   'native replay': async ({ f, act, intent, t }) => {
     const { host, path } = f, input = { kind: 'work', enabled: true }, replay = { role: 'replay', issuer: lead.subject };
