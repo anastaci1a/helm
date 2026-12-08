@@ -203,8 +203,8 @@ function admission(task, rows, { now, pricedAt = now, request: { account, scope,
     const horizon = pace.until - now;
     if (horizon <= 0) return 'unknown-policy';
     const [low, high, quota, lowerError, upperError] = pace.edges;
-    const charge = ([rate, left]) => rate * Math.min(horizon, left) / 3600;
-    const gross = pace.gross ?? [...running].reduce((sum, [row, pair]) => sum + (row !== task && charge(pair)), 0), own = charge([rate, remaining]);
+    const charge = ([rate, left], since = now) => rate * (Math.min(horizon, left) + now - since) / 3600;
+    const gross = pace.gross ?? [...running].reduce((sum, [row, pair]) => sum + (row !== task && charge(pair, pricedAt)), 0), own = charge([rate, remaining]);
     if (!ordered(0, gross)) return 'unknown-policy';
     if (quota !== undefined) {
       const spent = window.used_percent - pace.baseline, projected = spent + gross + own;

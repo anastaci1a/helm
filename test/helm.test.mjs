@@ -673,15 +673,15 @@ checkTest('p-1208-034315-24405 the running set prices the band', async () => {
   const declaration = { ...shadowTask.declaration, size: 7200, rateReview: { id: 'bound', rate: 1.2 } };
   const rows = [shadowTask, approval, otherTask, foreign].map(row => ({ ...row, declaration }));
   const t = 1796706399, live = [running('a', t)], x = ['x', , onOther];
-  const input = (used, now = t, sessions, gross) => observe(now, sessions, sessions && [start(t)],
-    { used, patch: { resets_at: 1797303600 }, pricing: { gross, baseline: 1, until: 1796727600, edges: [7500, 10500, 3.397, 1, -1] } });
+  const input = (used, now = t, sessions, pricedAt, gross) => ({ pricedAt, ...observe(now, sessions, sessions && [start(t)],
+    { used, patch: { resets_at: 1797303600 }, pricing: { gross, baseline: 1, until: 1796727600, edges: [7500, 10500, 3.397, 1, -1] } }) });
   const at = async (f, used = 1, to = [], ...rest) => (await f.check(input(used, ...rest), request(...to), to[2])).reason;
   const f = await enrolledFixture(rows), g = await enrolledFixture(rows);
-  deepEqual([await at(f, 1, [], t, undefined, 2.92), await at(f), await at(f, 4), await at(f, 1, ['b']), await at(f, 1, x, t + 3600, live),
+  deepEqual([await at(f, 1, [], t, undefined, undefined, 2.92), await at(f), await at(f, 4), await at(f, 1, ['b']), await at(f, 1.9, x, t + 3600, live, t + 3300), await at(f, 1.9, x, t + 3600, live),
     await at(f, 2.5, x, t + 10800, live), await at(g), await at(g, 4, ['c', alternate]), await at(g, 1, x),
     (await g.check(dispositionAt(input(), g.row.shadow.grants[0], { kind: 'terminal' })), await at(g, 1, x)),
     await at(await enrolledFixture([...rows, { ...task, id: 'task:z', shadow: legacyShadow('z') }]))],
-  ['pacing', 'admit', replayed, 'admit', 'admit', 'pacing', 'admit', 'admit', 'pacing', 'admit', unknownPolicy]);
+  ['pacing', 'admit', replayed, 'admit', 'pacing', 'admit', 'pacing', 'admit', 'admit', 'pacing', 'admit', unknownPolicy]);
 });
 const planHead = position => ({ writer: 'protected LEAD', position });
 const review = hash('review'), findings = [[review, 0], [review, 1]];
