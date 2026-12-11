@@ -178,6 +178,10 @@ function planMatches(plan, actor, brief, scope) {
     same(seal.slice(5), verdict) &&
     scope === digest([scopeOf(actor), hash(brief), seal, positions]);
 }
+// Permission layer. A task's tier selects its privilege level, and a fresh grant carries that level for the launch to apply.
+// NAME and ISSUE are the task's own and paths are under the workspace. A tier without a row is `agent`; a later level is one more row.
+const agent = { runAs: 'agent', directory: 'worktrees/NAME', writable: ['feedback/issues/ISSUE-NAME', 'cache/scratch/NAME', 'feedback/lead/inbox/NAME.txt'] };
+const levels = { __proto__: null, 1: agent, 2: agent, 3: agent };
 function admission(task, rows, { now, pricedAt = now, request: { account, scope, brief }, actor, source, policy, queueEligible }, head,
   occupied, remaining, windows, session, running) {
   const { declaration } = task;
@@ -297,7 +301,7 @@ function check(request, { book: { rows, records, stageOnce }, peers, actor, deci
   const grants = kept.map(grantRecord);
   if (fresh) {
     const { events, cursor } = input.events.result, event = mark(events, cursor);
-    grants.push({ id: request.id, account: request.account, binding, intent: request, revision: decision.revision,
+    grants.push({ id: request.id, account: request.account, binding, intent: request, level: levels[task.declaration.tier] ?? agent, revision: decision.revision,
       at: now, pricedAt: input.pricedAt ?? now, underuse: verdict === 'underuse', cut: { epoch: model.epoch, cursor, ...(event && { event }) } });
   }
   const shadow = { at: now, grants, stop, ...(!grants.length && refused && { refused }) };
@@ -490,7 +494,7 @@ function workspaceDisk(disk, root, source) {
   } catch {}
   return unknownHost;
 }
-const pace = { baseline: value => ordered(0, value, 100), gross: value => value === undefined || ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
+const pace = { baseline: value => ordered(0, value, 100), gross: value => value === undefined || ordered(0, value), edges: value => Array.isArray(value) && value.every(Number.isFinite) && (value.length === 2 || value.length === 5 && positive(value[2]) && value[0] <= value[1] && value[3] <= 0 && value[4] >= 0 && value.slice(0, 2).every(Number.isSafeInteger)), until: integer, cycle: text };
 const accountPolicy = { windows: value => plain(value) && Object.entries(value).every(([name, row]) => Object.hasOwn(windowSeconds, name) && fields(row, pace)) };
 const configSchema = { slots: value => integer(value) && value > 0, stallSeconds: integer,
   accounts: value => plain(value) && Object.entries(value).every(([id, row]) => /^[\w-]+:[\w-]+$/.test(id) && fields(row, accountPolicy)) };

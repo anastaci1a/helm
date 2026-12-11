@@ -369,12 +369,10 @@ for (const availability of ['running', undefined])
   traces['orphan SID ' + availability] = [[observe(100, [{ ...running('x', 90), availability }]), noClock, req]];
 const balanced = { reason: 'admit', underuse: false }, paced = { reason: 'pacing', underuse: false };
 const weeklyEdges = [7500, 9000, 100, 0, 0];
-// The exporter folds prior and hysteresis into the bounds and signed errors.
+// The exporter folds prior and hysteresis into the bounds; the errors only widen the interval.
 for (const [band, edges, rows, pricing] of [
   ['ordinary', weeklyEdges, [[89.002], [89.00499], [89.005], [89.00501, paced], [73.99499, admitted], [73.995], [73.99501]]],
-  ['prior over', [7500, 8500, 100, 2, 2], [[82.00499], [82.005, paced], [82.00501, paced]]],
-  ['prior under', [8000, 9500, 100, -2, -2], [[80.99499, admitted], [80.995], [80.99501]]],
-  ['misordered errors', [7500, 9000, 100, -15, 15], [[77, paced]]],
+  ['error interval', [7500, 9000, 100, -15, 15], [[77, paced]]],
   ['quota, baseline, gross and horizon', [7500, 9000, 50, 0, 0], [[48.5], [48.625, paced]], { baseline: 10, gross: 4, until: 125 }],
   ['lone hard bound', [0, 0.5], [[0, paced]], { gross: undefined }],
   ['lone quota', weeklyEdges, [[74.5], [90.5, paced]], { gross: undefined }],
@@ -669,12 +667,17 @@ for (const [name, span, used] of [['seven_day', 604800, 1], ['five_hour', 18000,
   f.host.version = version;
   deepEqual(await launch(f, req, input), granted);
 });
+checkTest('a grant carries the level of its tier for the launch to apply; a tier without a row gets the restricted level', async () => {
+  for (const tier of [1, 2, 3, undefined, 4, 'constructor', '__proto__'])
+    deepEqual((await ask(await approvedFixture({ ...shadowTask.declaration, tier }))).grants[0].level, { runAs: 'agent', directory: 'worktrees/NAME',
+      writable: ['feedback/issues/ISSUE-NAME', 'cache/scratch/NAME', 'feedback/lead/inbox/NAME.txt'] }, String(tier));
+});
 checkTest('p-1208-034315-24405 the running set prices the band', async () => {
   const declaration = { ...shadowTask.declaration, size: 7200, rateReview: { id: 'bound', rate: 1.2 } };
   const rows = [shadowTask, approval, otherTask, foreign].map(row => ({ ...row, declaration }));
   const t = 1796706399, live = [running('a', t)], x = ['x', , onOther];
   const input = (used, now = t, sessions, pricedAt, gross) => ({ pricedAt, ...observe(now, sessions, sessions && [start(t)],
-    { used, patch: { resets_at: 1797303600 }, pricing: { gross, baseline: 1, until: 1796727600, edges: [7500, 10500, 3.397, 1, -1] } }) });
+    { used, patch: { resets_at: 1797303600 }, pricing: { gross, baseline: 1, until: 1796727600, edges: [7500, 13444, 3.397, 0, 0] } }) });
   const at = async (f, used = 1, to = [], ...rest) => (await f.check(input(used, ...rest), request(...to), to[2])).reason;
   const f = await enrolledFixture(rows), g = await enrolledFixture(rows);
   deepEqual([await at(f, 1, [], t, undefined, undefined, 2.92), await at(f), await at(f, 4), await at(f, 1, ['b']), await at(f, 1.9, x, t + 3600, live, t + 3300), await at(f, 1.9, x, t + 3600, live),
@@ -1571,7 +1574,7 @@ checkTest('declared tree, pricing time, usage, horizon and pacing schema', async
   }
   const { check } = await pair();
   const edges = [[1], [1, null], weeklyEdges.slice(1),
-    ...[[0, 9001], [0, 7500.5], [2, 0], [3, null], [4, '0']].map(([index, value]) => weeklyEdges.with(index, value)), [...weeklyEdges, 0]];
+    ...[[0, 9001], [0, 7500.5], [2, 0], [3, null], [3, 1], [4, -1], [4, '0']].map(([index, value]) => weeklyEdges.with(index, value)), [...weeklyEdges, 0]];
   for (const pricing of [{ gross: -1 }, { gross: null }, ...edges.map(edges => ({ edges }))])
     await rejects(check(emptyAt({ pricing })), invalidPolicy);
   equal((await check(emptyAt({ pricing: { edges: weeklyEdges } }), request('weekly'))).reason, 'admit');
