@@ -1219,7 +1219,14 @@ diskTest('cleanup and refill', async f => {
   await withDiskLock(f, () => {
     slot.sample = null;
   });
-  deepEqual(await Promise.all([launch(f), launch(f)]), [held, held]);
+  // The second launch runs inside the first one's observation, so it meets the held observe.lock, never helm.lock.
+  let second;
+  host.observe = async (_, __, _signal, head) => {
+    delete host.observe;
+    await (second = launch(f));
+    return { revision: head?.revision, ...firstObservation };
+  };
+  deepEqual([await launch(f), await second], [held, held]);
   slot.sample = diskSample;
   host.beforeWrite = () =>
     withDiskLock(f, () => {
