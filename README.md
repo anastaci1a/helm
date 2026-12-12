@@ -15,3 +15,4 @@
 - `submitOnce(binding, plan, condition, signal)` binds grant, digest and plan to durable keys. Fence authorization, intent, deadline and target.
 - Lookup null is absent, undefined unknown. Stop assigned generation. Allocator seals fenced, preserved release.
 - Cutover proves provider overlap/restart, deployment occupancy, peer progress and 7,000 ms low-load U-R4 parity.
+- Format: `npx prettier@3.10.1 --print-width 110 --single-quote --arrow-parens avoid --write src test`.
