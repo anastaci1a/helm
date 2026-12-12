@@ -1,3 +1,15 @@
+// Helm: the shadow coordinator, three parts over one engine.
+// - Launch interface: creates tasks and launches agents. `check` admits a launch against the reservation
+//   head, the run clock, account pacing, workspace disk and sealed plans; the permission layer (`levels`)
+//   sets the level a fresh grant carries. `act` runs permitted native work, landing, close and retire. Model
+//   and account still come from the caller's request (follow-up F).
+// - Task-list manager: the owner book and the engine every verb runs in (authenticate, lock, stage, fence,
+//   rename, sync, deadlines), legacy import, peer books and the row rules for promise, question and decision
+//   rows. Verbs: read, write, hold, release, expire.
+// - Agent steering: what helm reads from a running agent and how it answers. `stop` captures a Stop reply
+//   into incidents and HOLD; `judge` settles the shadow judge.
+// Seams: check's reservation-head binding is launch state the engine hosts, and `read` derives a defect's
+// holder from launch fields, read-only.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -330,8 +342,9 @@ function planMatches(plan, actor, brief, scope) {
     scope === digest([scopeOf(actor), hash(brief), seal, positions])
   );
 }
-// Permission layer. A task's tier selects its privilege level, and a fresh grant carries that level for the launch to apply.
-// NAME and ISSUE are the task's own and paths are under the workspace. A tier without a row is `agent`; a later level is one more row.
+// Permission layer. A task's tier selects its privilege level, and a fresh grant carries that level for the
+// launch to apply. NAME and ISSUE are the task's own and paths are under the workspace. A tier without a row
+// is `agent`; a later level is one more row.
 const agent = {
   runAs: 'agent',
   directory: 'worktrees/NAME',
@@ -579,6 +592,7 @@ function check(
     grants: request ? (fresh ? grants.slice(-1) : []) : grants,
   };
 }
+/** Proves a landing from Hull's receipt, the declared paths and the positive budget deltas. */
 export function landingEvidence(d, hull, base, tree) {
   if (
     hull?.verdict !== 'pass' ||
@@ -662,6 +676,7 @@ const recordIdentity = row =>
   row.id.startsWith(row.kind + ':') &&
   (row.kind !== 'question' || settled(row) === (row.resolution !== undefined));
 const protectedFields = ['actions', 'shadow', 'judgments', 'holder', 'approver'];
+/** The actor's view of its owner book: its rows, insert-once staging, compare-and-set and checked writes. */
 function rowBook({ rows: records, revision, owner }, actor, publish) {
   const owned = row => boundTask(row) === actor.task;
   const rows = new Map(records.filter(owned).map(row => [row.id, row]));
@@ -677,6 +692,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
     await publish({ owner, revision: revision + 1, rows: records }, final);
     return ++revision;
   }
+  /** Reads one row; an open defect promise reports its current holder. */
   function read(id) {
     const row = rows.get(id);
     if (!valid({ kind: 'promise', type: 'defect', state: 'open' }, row)) return row;
@@ -693,6 +709,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
       holder.actions?.some(action => action.grant && action.plan?.kind === 'retire' && !abandoned(action));
     return { ...row, owner: relinquished ? actor.lead : holder.owner };
   }
+  /** Writes one row of the actor's task under the row rules; a signed review promotes a ready task. */
   function write(expected, row, successor) {
     cas(expected);
     requireThat(recordIdentity(row), 'invalid record identity');
@@ -700,6 +717,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
       root = rows.get(actor.task);
     if (row.owner && row.owner !== actor.worker && row.owner === read(row.id)?.owner) row.owner = prior.owner;
     const isTask = row.kind === 'task';
+    // A task row: only the lead creates it, its declaration never changes, terminal states need a receipt.
     requireThat(
       isTask
         ? actor.role === 'lead' &&
@@ -1097,6 +1115,7 @@ function enrolled(entries) {
   }
   return owners;
 }
+/** Returns helm's verbs over one engine for one host and credential; each verb is one bounded transaction. */
 export function helm(host, credential) {
   const { root } = host,
     [identity, lock] = structuredClone([host.identity, host.lock]);
@@ -1111,6 +1130,7 @@ export function helm(host, credential) {
       requireThat(regular(stat) && same(lock, fileIdentity(stat)), 'host lock replaced');
     });
   };
+  // Runs one verb inside its deadline and traces lateness; `check` maps retry symbols to hold reasons.
   const enter = async (verb, run) => {
     const start = performance.now();
     const deadline = Math.min(
@@ -1188,6 +1208,7 @@ export function helm(host, credential) {
       }
     }
   };
+  // One book transaction: authenticate, pin root and book, run the verb, publish under the lock and fence.
   const edit = async (verb, input, run, context) => {
     const { signal, timely, trace } = context;
     timely();
@@ -1371,6 +1392,7 @@ export function helm(host, credential) {
     read: id => transaction('read', id, (id, book) => book.read(id)),
     write: (expected, row, successor) =>
       transaction('write', [expected, row, successor], (input, book) => book.write(...input)),
+    /** Holds the actor's task with a reason. */
     hold: (expected, reason) =>
       transaction('hold', [expected, reason], ([expected, reason], { rows, save, cas }, actor) => {
         cas(expected);
@@ -1378,6 +1400,7 @@ export function helm(host, credential) {
         requireThat(task && text(reason) && (!task.holder || task.holder === actor.subject));
         return save([{ ...task, hold: reason, holder: actor.subject }]);
       }),
+    /** Releases a hold; an operator hold needs its holder. */
     release: expected =>
       transaction('release', expected, (expected, { rows, save, cas }, actor) => {
         cas(expected);
@@ -1390,6 +1413,7 @@ export function helm(host, credential) {
         );
         return save([{ ...task, hold: undefined, holder: undefined }]);
       }),
+    /** Admits, observes or replays a launch for task `id`; a fresh grant carries its tier's level. */
     check: (id, request) =>
       enter('check', context => {
         const frozen = structuredClone(request);
@@ -1460,6 +1484,7 @@ export function helm(host, credential) {
           });
         return attempt();
       }),
+    /** Expires an open question at its deadline to its default. */
     expire: (id, now) =>
       transaction('expire', [id, now], ([id, now], { rows, save }, actor) => {
         requireThat(id === actor.action && Number.isFinite(now) && now === actor.now);
@@ -1467,6 +1492,7 @@ export function helm(host, credential) {
         if (row?.kind === 'question' && row.state === 'open' && now >= (row.deadline ?? row.opened + 1800000))
           return save([{ ...row, state: 'expired', resolution: row.default }]);
       }),
+    /** Captures one Stop reply into incidents and HOLD, bound to the checked turn. */
     stop: (id, replyId, reply) =>
       enter('stop', context => {
         let checked;
@@ -1572,6 +1598,7 @@ export function helm(host, credential) {
           () => checked,
         );
       }),
+    /** Claims, runs and settles the pinned shadow judge for one reply. */
     judge: (id, replyId) =>
       enter('judge', async context => {
         let release;
@@ -1650,6 +1677,7 @@ export function helm(host, credential) {
           release?.();
         }
       }),
+    /** Runs one permitted action (work, land, close, retire) at most once, keyed by action id. */
     act: (id, actionId, input) =>
       transaction(
         'act',
