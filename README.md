@@ -1,5 +1,6 @@
 # Helm
 
+- Parts over `src/core.mjs`: `launch.mjs` (task rows, `check`, `act`), `tasks.mjs` (engine, `read`, `write`, `hold`, `release`, `expire`), `steering.mjs` (`stop`, `judge`). `helm.mjs` joins them.
 - `helm` authenticates before locking. Provision roots and owners.
 - `check` binds membership, head, policy and observations. Grants replay. Reset binds account, plan time, outcome and cycle.
 - Sync staging before helm.lock. Fence head, versions, books and deadline at rename. Unlock before directory sync.
