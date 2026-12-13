@@ -132,7 +132,7 @@ export function steering(e, { root, identity, checkedReply, native, permits, wor
           { rows, save, stageOnce },
           actor,
           live,
-          { registered, rosterAt, judgeAt, importHeld },
+          { registered, rosterAt, judgeAt },
         ) => {
           const task = rows.get(id),
             { grant, protocol } = actor,
@@ -170,20 +170,14 @@ export function steering(e, { root, identity, checkedReply, native, permits, wor
             requireThat(same((checked ??= request), request), 'Stop binding changed');
             const previous = turnEntries.find(item => same(item.key, key));
             requireThat(
-              importHeld
-                ? previous
-                : turnEntries.every(item => valid(judge, item.proof) && item.proof.config === actor.cut),
+              turnEntries.every(item => valid(judge, item.proof) && item.proof.config === actor.cut),
               'judge binding changed',
             );
             if (previous) {
               requireThat(previous.grant === grant);
               requireThat(previous.digest === replyHash, 'reply changed');
               requireThat(same(previous.proof, proof), 'evidence changed');
-              return {
-                ...previous.result,
-                hold: importHeld ? previous.result.hold || 'HOLD' : previous.result.hold,
-                correction: null,
-              };
+              return { ...previous.result, correction: null };
             }
           }
           let hold = task.hold;

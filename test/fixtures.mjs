@@ -309,17 +309,7 @@ export function fixture(initial = [task]) {
     ...host,
     owners: new Map(owners).set(key, { ...owners.get(key), ...patch }),
   });
-  const offline = (
-    rows = initial,
-    revision = 1,
-    actor = lead,
-    binding = row => ({
-      ...actor,
-      task: row.parent ?? (row.kind === 'task' ? row.id : actor.task),
-      approver: actor.subject,
-    }),
-    patch,
-  ) => {
+  const offline = (rows = initial, actor = lead) => {
     const key = ownerKey(actor),
       cwd = actor.cwd ?? repo;
     const tasks = new Map(
@@ -329,14 +319,22 @@ export function fixture(initial = [task]) {
       ].map(([id, worker]) => [id, { worker, protocol: 'v1' }]),
     );
     owners.set(key, { cwd, aliases: new Map([[cwd, identity(cwd)]]), tasks, roster, cut: archive().cut });
-    const offlineImport = () => ({
-      revision,
-      rows: rows.map(row => (row.revision === undefined ? { ...row, revision } : row)),
-    });
-    return reopen({ offlineImport, binding, ...patch }, key);
+    return reopen({}, key);
   };
-  const enroll = (rows, revision, actor = lead, binding) =>
-    bind(actor, offline(rows, revision, actor, binding)).read(actor.task);
+  const enroll = (rows = initial, revision = 1, actor = lead) => {
+    const opener = offline(rows, actor);
+    put(bookPath(actor), {
+      owner: ownerPair(actor),
+      revision,
+      rows: rows.map(row => ({
+        revision,
+        ...row,
+        ...(row.kind !== 'task' && { parent: row.parent ?? actor.task }),
+        ...(row.kind === 'decision' && row.state === 'approved' && { approver: actor.subject }),
+      })),
+    });
+    return bind(actor, opener).read(actor.task);
+  };
   const write = (expected, row, patch) =>
     bind({ approval: sha([expected, row]), ...patch }).write(expected, row);
   const act = (input = { kind: 'work' }, action = 'action', patch) =>

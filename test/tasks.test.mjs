@@ -1,4 +1,4 @@
-// Task-list manager tests: row rules, holds, questions, legacy import, review promotion and the part views.
+// Task-list manager tests: row rules, holds, questions, review promotion and the part views.
 import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { engine } from '../src/tasks.mjs';
@@ -16,10 +16,8 @@ import {
   execFileSync,
   firstObservation,
   fixture,
-  foreign,
   invalidPolicy,
   lead,
-  otherId,
   promiseId,
   proof,
   question,
@@ -27,8 +25,6 @@ import {
   roster,
   runCases,
   sha,
-  shadowTask,
-  tag,
   task,
   taskId,
   withDiskLock,
@@ -122,15 +118,7 @@ diskTest('promise deadline and recurring close', async (f, { mock: { timers } })
     ].map(trace => ['write', trace]),
   );
 });
-checkTest('legacy import refuses an orphan and uncertified evidence before publication', async () => {
-  for (const row of [foreign, { ...question, parent: otherId }, approval]) {
-    const f = fixture();
-    await rejects(
-      f.enroll([shadowTask, row], 1, lead, child => ({ ...lead, task: child.parent ?? taskId })),
-      /unverified legacy owner|unverified legacy approval/,
-    );
-    throws(f.read, { code: 'ENOENT' });
-  }
+checkTest('a held question keeps its HOLD through a worker edit', async () => {
   const hold = 'awaiting copy review',
     note = 'copy reviewed';
   const f = await enrolledFixture([task, { ...question, hold }]);
@@ -140,40 +128,13 @@ checkTest('legacy import refuses an orphan and uncertified evidence before publi
   const edited = await readQuestion();
   deepEqual([edited.note, edited.hold], [note, hold]);
 });
-checkTest('legacy action uses only a certified original namespace', async () => {
-  const f = fixture(),
-    input = { kind: 'work' },
-    old = { id: 'old', digest: sha(input), input };
-  const grant = [lead.subject, agent, 'work', 'turn', 'old', 'original-key'];
-  await f.enroll([{ ...task, actions: [old] }], 8, lead, () => ({ ...lead, action: () => grant }));
-  const before = f.bytes,
-    lookups = [];
-  f.host.native = () => ({
-    lookup: binding => {
-      lookups.push(binding);
-      return tag(binding, 'recovered');
-    },
-  });
-  for (const legacy of [undefined, 'rebound']) await denied(f.act(input, 'old', { legacy }));
-  deepEqual([lookups, f.bytes], [[], before]);
-  equal(await f.act(input, 'old', { legacy: grant.at(-1) }), 'recovered');
-  deepEqual([lookups[0].grant, f.rev], [grant, 9]);
-  const held = await enrolledFixture([{ ...task, actions: [old] }], 8);
-  held.host.native = () => {
-    throw Error('unknown old namespace reached native');
-  };
-  equal(await held.act(input, 'old'), undefined);
-  deepEqual(held.row.actions, [{ ...old, grant: null }]);
-});
 checkTest(
-  'reviewer signs, reasoned extensions and unsigned imports pass, and bad bootstraps refuse',
+  'reviewer signs, reasoned extensions and unsigned approved questions pass, and bad bootstraps refuse',
   async () => {
     const f = fixture();
     await f.enroll(
       [task, { ...question, state: 'approved' }, { ...approval, declaration: proof, state: 'open' }],
       1,
-      lead,
-      row => ({ ...lead, task: row.parent ?? taskId }),
     );
     equal(await f.write(1, { ...question, state: 'reviewed', deadline: 1800001, reason: 'r' }, worker), 2);
     for (const role of ['hook', 'scheduler'])

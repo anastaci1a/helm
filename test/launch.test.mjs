@@ -1863,7 +1863,7 @@ checkTest('spare capacity replay and first settlement', async () => {
 checkTest('missing, unregistered or corrupt peer books hold', async () => {
   const f = await pair(),
     reason = async () => (await ask(f, nextRequest)).reason;
-  f.offline([], 0, peer);
+  f.offline([], peer);
   deepEqual(await reason(), noClock);
   await f.enroll([], 0, peer);
   deepEqual(
@@ -1882,7 +1882,7 @@ checkTest('protected acts bind result type, pending plans and replay', async () 
   const declaration = { ...proof, ref: 'main' },
     gated = [];
   const f = await enrolledFixture([
-    { ...task, state: 'reviewed', declaration, actions: [{ id: 'p' }] },
+    { ...task, state: 'reviewed', declaration, actions: [{ id: 'p', grant: null }] },
     ...[artifact, [result]].map((result, index) => ({
       ...approval,
       id: 'decision:' + index,
@@ -1959,13 +1959,12 @@ checkTest('a replayed landing receipt lands only once the target holds it', asyn
             digest: sha(input),
             input,
             plan: { kind: 'land', ref: 'main', expected: previous, result },
+            grant: [lead.subject, agent, 'land', 'turn', 'land', 'k'],
           },
         ],
       },
     ],
     1,
-    lead,
-    () => ({ ...lead, action: () => [lead.subject, agent, 'land', 'turn', 'land', 'k'] }),
   );
   let target;
   f.host.native = () => ({

@@ -1,9 +1,8 @@
 // Agent steering tests: Stop capture, HOLD, the shadow judge and report-back filings.
-import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
+import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { setImmediate as drain } from 'node:timers/promises';
 import {
-  account,
   agent,
   cached,
   cases,
@@ -11,9 +10,7 @@ import {
   denied,
   enrolledFixture,
   entries,
-  fixture,
   fromEntries,
-  git,
   keys,
   lead,
   ownerPair,
@@ -26,7 +23,6 @@ import {
   roster,
   runCases,
   sha,
-  shadowTask,
   stringify,
   tag,
   task,
@@ -142,89 +138,6 @@ Object.assign(cases, {
     equal((await f.stop('x', 'UPHOLD HOLDING.')).hold, undefined);
   },
 });
-for (const mixed of [false, true])
-  checkTest(
-    mixed
-      ? 'mixed archived configurations hold the exact parent book and both Stop retries'
-      : 'exact parent Stop and charges survive interrupted owner import',
-    async t => {
-      const shadow = {
-        at: 100,
-        cursor: 0,
-        completed: 0,
-        owned: { legacy: { account, after: 0, at: 99, remaining: 100 } },
-      };
-      let legacy = { revision: 1, rows: [{ ...shadowTask, shadow, revision: 1 }] },
-        delivery;
-      const f = fixture(),
-        { bind } = f,
-        replies = mixed
-          ? ['first', 'second'].map(reply =>
-              checkedStop(f, legacy.rows[0], reply, { model: sha(reply), policy: sha('rules') }),
-            )
-          : [checkedStop(f, legacy.rows[0])];
-      const [
-        {
-          body,
-          stop,
-          evidence: { turn: grant },
-        },
-      ] = replies;
-      const { helm: previous } = await import(
-        'data:text/javascript,' +
-          encodeURIComponent(git('show', '2e2ca964a112cf3681ce4837af85576ed3b94627:src/helm.mjs'))
-      );
-      const prior = previous(
-        {
-          read: () => legacy,
-          write: (_, book) => {
-            legacy = book;
-          },
-        },
-        f.path + '.parent',
-        { checkedReply: () => delivery.evidence },
-      );
-      for (const expected of [resultHold, cached])
-        for (delivery of replies) deepEqual(await prior.stop(taskId, delivery.reply, body), expected);
-      const [row, capture] = legacy.rows,
-        [judgment] = row.judgments;
-      deepEqual(
-        [legacy.revision, ...row.judgments.map(entry => entry.grant)],
-        [1 + replies.length, ...replies.map(() => undefined)],
-      );
-      const offline = (certified, patch) =>
-        f.offline(
-          legacy.rows,
-          legacy.revision,
-          lead,
-          record => ({
-            ...lead,
-            task: record.parent ?? record.id,
-            judgment: entry =>
-              certified && row.judgments.some(item => sha(entry) === sha(item)) ? grant : undefined,
-          }),
-          patch,
-        );
-      const enroll = certified => bind(lead, offline(certified)).read(taskId);
-      f.host.checkedReply = actor => replies.find(entry => entry.reply === actor.reply[0])?.evidence;
-      if (mixed) {
-        const source = offline(true, { history: new Map(replies.map(entry => [entry.cut, roster])) });
-        await rejects(bind(lead, source).read(taskId), /legacy book held/);
-        for (const entry of replies) deepEqual(await entry.stop(body, {}, source), cached);
-        await denied(stop(body, { grant: 'rebound' }, source));
-      } else {
-        const imported = { ...row, judgments: [{ ...judgment, grant }] },
-          next = stringify({ owner: ownerPair(lead), revision: 2, rows: [imported, capture] });
-        await recovery(t, f, () => enroll(true), { next, result: imported });
-        deepEqual([await bind().read(taskId), await stop(), await stop()], [imported, cached, cached]);
-        await denied(stop(body, { grant: 'rebound' }));
-        equal(f.bytes, next);
-        rmSync(f.path);
-        await rejects(enroll(false), /unverified legacy judgment/);
-      }
-      throws(f.read, { code: 'ENOENT' });
-    },
-  );
 checkTest('shadow Stop commits checked capture and intent once', async t => {
   const f = await enrolledFixture();
   const old = f.bytes,

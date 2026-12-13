@@ -1,5 +1,5 @@
 // Task-list manager (part 2): the owner book and the engine every verb runs in (authenticate, lock, stage,
-// fence, rename, sync, deadlines), legacy import, peer books and the row rules for promise, question and
+// fence, rename, sync, deadlines), peer books and the row rules for promise, question and
 // decision rows. Verbs: read, write (every row but task rows), hold, release, expire. `as(part, rule)` hands
 // a part only its book members and context keys; its `save` may change only the task-row fields `owners`
 // gives it and insert only incident rows, and every other change goes through `write` and its row rules.
@@ -28,7 +28,6 @@ import {
   approved,
   bootstrap,
   busy,
-  checkedEvidence,
   conflict,
   digest,
   expired,
@@ -37,7 +36,6 @@ import {
   headChanged,
   inode,
   integer,
-  judgeBinding,
   locked,
   ordered,
   plain,
@@ -122,7 +120,7 @@ const parts = {
     'head authority peers fence renew barrier cwd signal condition trace',
   ],
   tasks: ['rows save cas read write', ''],
-  steering: ['rows stageOnce save', 'registered rosterAt judgeAt importHeld barrier condition'],
+  steering: ['rows stageOnce save', 'registered rosterAt judgeAt barrier condition'],
 };
 const pick = (value, names) =>
   Object.fromEntries(
@@ -336,82 +334,6 @@ function validateBook(book, owner, tasks) {
   );
   return book;
 }
-function importBook(legacy, owner, registration, judgeAt) {
-  requireThat(
-    integer(legacy?.revision) && Array.isArray(legacy.rows) && legacy.rows.every(recordIdentity),
-    'invalid legacy revision',
-  );
-  let held = false;
-  const rows = legacy.rows.map(row => {
-    const binding = registration.binding(row),
-      { task, approver } = binding ?? {};
-    requireThat(
-      same([binding?.project, binding?.lead], owner) &&
-        registration.tasks.has(task) &&
-        (row.kind === 'task'
-          ? row.id === task && row.parent === undefined
-          : row.parent === undefined || row.parent === task),
-      'unverified legacy owner',
-    );
-    requireThat(
-      row.kind !== 'decision' ||
-        row.state !== 'approved' ||
-        (text(approver) && (row.approver === undefined || row.approver === approver)),
-      'unverified legacy approval',
-    );
-    const actions = row.actions?.map(action => {
-      const grant = binding.action?.(action);
-      requireThat(
-        grant == null ||
-          (Array.isArray(grant) &&
-            grant.length === 6 &&
-            grant[5] != null &&
-            grant[1] === registration.tasks.get(task).worker &&
-            grant[2] === action.input?.kind &&
-            [grant[0], grant[3], grant[4]].every(text) &&
-            action.digest === digest(action.input)),
-        'unverified legacy grant',
-      );
-      return { ...action, grant: grant ?? null };
-    });
-    const pins = new Map(),
-      judgments = row.judgments?.map(entry => {
-        const { proof, reply, digest: replyHash } = entry,
-          grant = binding.judgment?.(entry);
-        const [project, lead] = owner,
-          { config, turn, reply: replyId } = proof ?? {};
-        requireThat(
-          row.kind === 'task' &&
-            text(row.owner) &&
-            text(grant) &&
-            (entry.grant === undefined || entry.grant === grant) &&
-            entry.claim === undefined &&
-            entry.outcome === undefined &&
-            [turn, replyId].every(text) &&
-            same(entry.key, [project, lead, task, 'judge', turn, replyId]) &&
-            typeof reply === 'string' &&
-            digest(reply) === replyHash &&
-            checkedEvidence(
-              proof,
-              judgeBinding({ project, lead, task, turn, cut: config }, replyId, row.owner, judgeAt(config)),
-              replyHash,
-            ),
-          'unverified legacy judgment',
-        );
-        held ||= (pins.get(turn) ?? config) !== config;
-        pins.set(turn, config);
-        return { ...entry, grant };
-      });
-    return {
-      ...row,
-      ...(row.kind !== 'task' && { parent: task }),
-      ...(approver && row.kind === 'decision' && { approver }),
-      ...(actions && { actions }),
-      ...(judgments && { judgments }),
-    };
-  });
-  return { book: validateBook({ owner, revision: legacy.revision, rows }, owner, registration.tasks), held };
-}
 const roles = new Map(
   Object.entries({
     lead: 'read write check expire act release file',
@@ -424,12 +346,7 @@ const roles = new Map(
   }).map(([role, verbs]) => [role, verbs.split(' ')]),
 );
 function enrolled(entries) {
-  const owners = new Map(
-    [...entries].map(([key, entry]) => {
-      const { binding, offlineImport, ...data } = entry;
-      return [key, { ...entry, ...structuredClone(data) }];
-    }),
-  );
+  const owners = new Map(structuredClone([...entries]));
   const projects = new Map();
   for (const [key, { aliases, cwd, cut, roster }] of owners) {
     const owner = JSON.parse(key);
@@ -643,34 +560,13 @@ export function engine(host, credential) {
     };
     try {
       requireThat(same(identity, fileIdentity(fstatSync(rootFd))), 'registered directory unavailable');
-      let book,
-        importHeld = false;
-      try {
-        book = validateBook(await load(path), owner, registration.tasks);
-      } catch (error) {
-        if (error.code !== 'ENOENT' || !registration.offlineImport) throw error;
-        requireThat(
-          (actor.role === 'lead' && verb === 'read') || (verb === 'stop' && actor.enrollment === 'shadow'),
-        );
-        ({ book, held: importHeld } = importBook(
-          await registration.offlineImport(),
-          owner,
-          registration,
-          judgeAt,
-        ));
-        requireThat(
-          importHeld === (verb === 'stop'),
-          importHeld ? 'legacy book held: judge binding changed' : undefined,
-        );
-        if (!importHeld) await publish(book);
-      }
+      const book = validateBook(await load(path), owner, registration.tasks);
       const result = await run(snapshot, rowBook(book, actor, publish), actor, live, {
         registered: task.protocol,
         head,
         cwd,
         rosterAt,
         judgeAt,
-        importHeld,
         signal,
         authority,
         condition: Object.freeze({ version, deadline: context.deadline }),
