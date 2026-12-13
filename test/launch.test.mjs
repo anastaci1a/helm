@@ -521,11 +521,6 @@ async function play(journal, steps, last, mask, { slots, books, state } = {}) {
   const saved = f.bytes;
   await poll(last, null, spent.length - 1);
   equal(f.bytes, saved);
-  if (books)
-    equal(
-      f.book.rows.some(row => row.shadow?.owned),
-      spent.includes(null),
-    );
   if (books?.length > 1) equal((await poll(last, 'b', 0)).reason, noClock);
   return [...spent, reason];
 }
@@ -533,21 +528,19 @@ const admitA = [100, 'a', 0],
   stopA = stop(130),
   admitB = [120, 'b', 1];
 const late = [...closed, [...start(125), 'claude', 505], [...stop(128), 'claude', 505]];
-const book = (
-  at,
-  cursor,
-  completed,
-  [after, remaining = 100, extra, granted = 100],
-  row = shadowTask,
-  size = 100,
-) => ({
+const book = (at, target = account, granted = 100, event, row = shadowTask) => ({
   ...row,
-  declaration: { ...row.declaration, size },
   shadow: {
     at,
-    cursor,
-    completed,
-    owned: { a: { account, epoch, at: granted, after, remaining, ...extra } },
+    grants: [
+      {
+        id: 'a',
+        account: target,
+        at: granted,
+        cut: { epoch, cursor: event?.[0] ?? 0, ...(event && { event }) },
+      },
+    ],
+    stop: null,
   },
 });
 const seeded = (history, now, expected, ...books) => [history, [], now, expected, { books }];
@@ -594,45 +587,14 @@ const clockRows = {
     600,
     [3, 0, reserved],
   ],
-  'B-F1 a consistent replay is not charged twice': seeded(
-    [a1, stopA],
-    150,
-    [20],
-    book(135, 2, 20, [0, 80, { released: true }]),
-  ),
-  'an unbound legacy cut holds': seeded(
-    history,
-    150,
-    [null],
-    book(120, 1, 0, [0, 100, { epoch: undefined }]),
-  ),
-  'C-F2 a partial legacy history refuses': seeded(history, 150, [null], book(120, 5, 0, [5])),
-  'D-F1 a seeded completed total above the replayed closed spend refuses': seeded(
-    [a1, stopA],
-    150,
-    [null],
-    book(135, 2, 50, [0, 50, { released: true }]),
-  ),
-  'a lost total above the replayed spend refuses': seeded(history, 150, [null], book(135, 1, 0, [0, 0])),
-  'RV-2 a re-granted sid with open time above the lost interval refuses': seeded(
-    [start(10), stop(70), a1, stop(250)],
-    300,
-    [null],
-    book(200, 3, 60, [2, 940], shadowTask, 1000),
-  ),
   'transfer splits running spend at grant': seeded(
     history,
     250,
     [90, 50],
-    book(150, 1, 0, [0, 90]),
-    book(210, 1, 0, [1, 100, {}, 200], otherTask),
+    book(150),
+    book(210, account, 200, [1, 'a', 110], otherTask),
   ),
-  'a closed run must match its grant provider': seeded(
-    closed,
-    150,
-    [null],
-    book(135, 2, 0, [0, 100, { account: codex }]),
-  ),
+  'a closed run must match its grant provider': seeded(closed, 150, [null], book(135, codex)),
 };
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
 async function unchanged(f, run, expected, label) {
@@ -1538,7 +1500,6 @@ checkTest('native authorization before replay', async () => {
     { turn: 'other' },
     { operation: 'land' },
     { grant: 'other' },
-    { legacy: 'old' },
     worker,
     { ...b, ...replay },
     onOther,
@@ -1882,7 +1843,7 @@ checkTest('protected acts bind result type, pending plans and replay', async () 
   const declaration = { ...proof, ref: 'main' },
     gated = [];
   const f = await enrolledFixture([
-    { ...task, state: 'reviewed', declaration, actions: [{ id: 'p', grant: null }] },
+    { ...task, state: 'reviewed', declaration },
     ...[artifact, [result]].map((result, index) => ({
       ...approval,
       id: 'decision:' + index,
@@ -1900,7 +1861,6 @@ checkTest('protected acts bind result type, pending plans and replay', async () 
   for (const review of ['decision:0', 'decision:1'])
     equal(await f.act({ kind: 'land', review }, 'land'), 'refused');
   deepEqual(gated, [artifact]);
-  equal(await f.act({ kind: 'land' }, 'p', { role: 'replay', issuer: 'lead' }), undefined);
   equal(await f.act(undefined, 'w', onOther), 'done');
   await denied(f.act({ kind: 'x' }, 'x'));
 });
@@ -1959,7 +1919,7 @@ checkTest('a replayed landing receipt lands only once the target holds it', asyn
             digest: sha(input),
             input,
             plan: { kind: 'land', ref: 'main', expected: previous, result },
-            grant: [lead.subject, agent, 'land', 'turn', 'land', 'k'],
+            grant: [lead.subject, agent, 'land', 'turn', 'land', null],
           },
         ],
       },
@@ -1977,7 +1937,7 @@ checkTest('a replayed landing receipt lands only once the target holds it', asyn
   ]) {
     target = head;
     equal(
-      await f.act(input, 'land', { role: 'replay', subject: 'scheduler', issuer: lead.subject, legacy: 'k' }),
+      await f.act(input, 'land', { role: 'replay', subject: 'scheduler', issuer: lead.subject }),
       receipt,
     );
     equal(f.row.state, state);
@@ -1985,7 +1945,7 @@ checkTest('a replayed landing receipt lands only once the target holds it', asyn
 });
 checkTest('a missing event provider cannot match an account prefix', async () => {
   const target = 'undefined:work',
-    f = await enrolledFixture([book(100, 0, 0, [0, 100, { account: target }])]);
+    f = await enrolledFixture([book(100, target)]);
   const input = poll([running('a', 110, target)], a1),
     [event] = input.events.result.events;
   delete event.provider;

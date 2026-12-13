@@ -100,12 +100,11 @@ function incarnations(history, latest, observed) {
   }
   return runs;
 }
-function spend(grants, runs, t, closed) {
+function spend(grants, runs, t) {
   const total = new Map();
   for (const [id, list] of runs) {
     const owned = grants.filter(grant => grant.id === id);
     for (const { hook, window, end, seq } of list) {
-      if (closed && !(end <= t)) continue;
       let from = window && !ordered(window[0], hook, window[1]) ? window[0] : hook;
       for (let k = owned.findLastIndex(grant => grant.cut.cursor < seq); k < owned.length; k++) {
         const to = Math.min(Math.max(owned[k + 1]?.at ?? Infinity, from), end ?? t, t);
@@ -120,18 +119,7 @@ function spend(grants, runs, t, closed) {
   }
   return total;
 }
-const bookGrants = rows =>
-  rows.flatMap(row =>
-    (
-      row.shadow?.grants ??
-      Object.entries(row.shadow?.owned ?? {}).map(([id, { account, at, after, epoch }]) => ({
-        id,
-        account,
-        at,
-        cut: { cursor: after, epoch },
-      }))
-    ).map(grant => ({ ...grant, row })),
-  );
+const bookGrants = rows => rows.flatMap(row => (row.shadow?.grants ?? []).map(grant => ({ ...grant, row })));
 function clock(bindings, task, previous, { state, events, now }) {
   const { snapshot, sessions } = state?.result ?? {};
   const { cursor, events: history, cut } = events?.result ?? {};
@@ -154,7 +142,6 @@ function clock(bindings, task, previous, { state, events, now }) {
   )
     return;
   const grants = bindings.filter(grant => !grant.receipt);
-  for (const { row, cut } of grants) if (!row.shadow.grants) cut.event = mark(history, cut.cursor);
   const gaps = cut?.open_gaps;
   if (
     !Array.isArray(gaps) ||
@@ -197,14 +184,6 @@ function clock(bindings, task, previous, { state, events, now }) {
               ordered(open.window?.[0], session.active_since, open.window?.[1]))
         : !session || session.availability === 'stopped';
     })
-  )
-    return;
-  const legacy = previous.owned && Object.values(previous.owned);
-  if (
-    legacy &&
-    ((spend(grants, runs, previous.at, true).get(task) ?? 0) < (previous.completed ?? 0) ||
-      (spend(grants, runs, previous.at).get(task) ?? 0) <
-        task.declaration.size - Math.min(...legacy.map(claim => claim.remaining)))
   )
     return;
   return { epoch, runs, latest, roster, amounts: spend(grants, runs, now) };
@@ -740,14 +719,9 @@ export function launch(e, { root, disk, observe, native: bridge, permits }) {
           }
           const key = [...scopeOf(actor), 'act', actionId],
             inputHash = digest(snapshot);
-          const grant = [issuer, actor.worker, kind, actor.turn, actor.grant, actor.legacy ?? null];
+          const grant = [issuer, actor.worker, kind, actor.turn, actor.grant, null];
           requireThat(!replay || action);
-          if (action && action.grant === null) return;
-          requireThat(
-            action
-              ? same(action.grant, grant) && (!action.key || same(action.key, key))
-              : actor.legacy === undefined,
-          );
+          requireThat(!action || (same(action.grant, grant) && (!action.key || same(action.key, key))));
           let intent = action ?? { id: actionId, key, grant, digest: inputHash, input: snapshot };
           requireThat(intent.digest === inputHash, 'action input changed');
           if (abandoned(intent)) return 'refused';
