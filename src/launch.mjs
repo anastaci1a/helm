@@ -724,7 +724,8 @@ export function launch(e, { root, disk, observe, native: bridge, permits }) {
           requireThat(!action || (same(action.grant, grant) && (!action.key || same(action.key, key))));
           let intent = action ?? { id: actionId, key, grant, digest: inputHash, input: snapshot };
           requireThat(intent.digest === inputHash, 'action input changed');
-          const terminal = receipt => kind !== 'retire' || (intent.plan && receipt === digest(intent.plan));
+          const terminal = receipt =>
+            kind !== 'retire' || receipt === 'refused' || (intent.plan && receipt === digest(intent.plan));
           if (intent.receipt != null) return terminal(intent.receipt) ? intent.receipt : undefined;
           const adapter = bridge(actor);
           const call = async (method, step, ...args) => {
@@ -784,9 +785,11 @@ export function launch(e, { root, disk, observe, native: bridge, permits }) {
             if (kind === 'retire') {
               await barrier();
               trace.retire = key;
-              if ((await submit(['stop'], plan)) !== plan.generation) return;
+              const stopped = await submit(['stop'], plan);
+              if (stopped === 'refused') receipt = stopped;
+              else if (stopped !== plan.generation) return;
             }
-            receipt = await submit([], plan ?? intent.input);
+            receipt ??= await submit([], plan ?? intent.input);
           }
           if (receipt == null) return receipt;
           if (!terminal(receipt)) return receipt === 'refused' ? receipt : undefined;

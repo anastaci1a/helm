@@ -448,8 +448,12 @@ const lifecycle = {
   'unknown retirement stop keeps files': [[{ ...retire, stop: 'unknown' }, null]],
   'retirement requires reachable commits and preserved work': [
     [{ ...retire, reachable: false }],
-    [{ ...retire, work: 'dirty' }],
-    [{ ...retire, work: 'saved' }, 'retired', 2],
+    [{ ...retire, work: 'dirty', action: 'second' }],
+    [{ ...retire, work: 'saved', action: 'third' }, 'retired', 2],
+  ],
+  'a refused stop settles the retire and a fresh retire stops again': [
+    [{ ...retire, stop: 'refused' }],
+    [{ ...retire, action: 'second' }, 'retired', 2],
   ],
   'execution-time stop becomes unknown after intent': [[{ ...retire, loseStop: true }, null]],
   'retire holds existing scratch with a foreign occupant': [[{ ...retire, occupied: true }]],
@@ -946,7 +950,7 @@ for (const [name, trace] of entries(lifecycle))
       };
       native.retire = (verb, plan) => {
         calls.push(verb ?? 'release');
-        if (verb === 'stop') return stop() === 'confirmed' ? plan.generation : undefined;
+        if (verb === 'stop') return { confirmed: plan.generation, refused: 'refused' }[stop()];
         if (verb === 'remove') return remove(plan);
         const owned = plan.resources.filter(item => item.task === plan.task && item.owner === plan.owner);
         return owned.every(remove) ? sha(plan) : 'refused';
@@ -958,11 +962,15 @@ for (const [name, trace] of entries(lifecycle))
         return step.lost ? undefined : target;
       };
       const observed = await act({ kind: 'land', review: review.id, ...step.input }, step.action);
-      deepEqual(observed, receipt === 'retired' ? sha(intent().plan) : (receipt ?? undefined));
+      deepEqual(observed, receipt === 'retired' ? sha(intent(step.action).plan) : (receipt ?? undefined));
       if (step.input?.kind === 'retire')
         deepEqual(
           calls,
-          receipt === null ? ['stop'] : step.occupied ? ['stop', 'release', 'custody'] : ['stop', 'release'],
+          stop() !== 'confirmed'
+            ? ['stop']
+            : step.occupied
+              ? ['stop', 'release', 'custody']
+              : ['stop', 'release'],
         );
       if (receipt === null) equal(f.row.actions[0].receipt, undefined);
       const owned = receipt === 'retired' ? [] : step.transfer ? ['next'] : ['owned', 'next'];

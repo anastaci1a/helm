@@ -29,7 +29,7 @@ export const claim = (root, value) => {
 export async function round(root, workspace, caller, { sessions, archives }, token) {
   const held = watcher(root);
   if (held.token !== token) return;
-  // Each listed session id, true when stopped. An id in both listings takes its state availability.
+  // Each listed session id, true when halted. An id in both listings takes its state availability.
   const stopped = new Map([
     ...archives.map(({ id }) => [id, true]),
     ...sessions.map(({ id, availability }) => [id, halted(availability)]),

@@ -542,6 +542,7 @@ export function runCases(traces = {}, lifecycle = {}) {
       const admission = Object.hasOwn(traces, name) || name.startsWith('H6 disk ');
       const f = fixture([admission ? shadowTask : task]);
       const intent = (id = 'action') => f.row.actions.find(action => action.id === id);
+      const refused = {};
       const native = {
         runs: 0,
         lookup: () => undefined,
@@ -560,13 +561,16 @@ export function runCases(traces = {}, lifecycle = {}) {
           ]),
         ),
         lookup: async binding => tag(binding, await native.lookup(...binding.key.slice(4))),
-        submitOnce: async (binding, plan) =>
-          tag(
-            binding,
-            await (binding.key[5] || plan.kind === 'retire'
+        // A refused key replays its refusal; only a new key dispatches again.
+        submitOnce: async (binding, plan) => {
+          const value =
+            refused[binding.key] ??
+            (await (binding.key[5] || plan.kind === 'retire'
               ? native.retire(binding.key[5], plan)
-              : native.run(binding.key[4], plan)),
-          ),
+              : native.run(binding.key[4], plan)));
+          if (value === 'refused') refused[binding.key] = value;
+          return tag(binding, value);
+        },
       });
       if (!Object.hasOwn(lifecycle, name)) await f.enroll();
       if (admission) await f.write(1, approval);
