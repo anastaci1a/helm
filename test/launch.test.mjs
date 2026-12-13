@@ -483,7 +483,6 @@ async function planFixture(plan, { brief = 'build brief', id = taskId, scope } =
   return { f, request, check, denied };
 }
 const revisedFinding = finding => ({ seal: changesSeal.with(6, findings.with(1, finding)) });
-const historicalPath = process.env.HELM_PLAN_RECEIPT;
 const held = [unknownDisk, 0],
   contended = ['unknown-book', 0],
   overdue = ['unknown-deadline', 0],
@@ -742,9 +741,14 @@ Object.assign(cases, {
     equal(await act(retry, 'retire', replay), sealed);
   },
 });
-for (const availability of ['running', undefined])
+// A stopped session without a grant holds no slot; any other one holds the clock.
+for (const [availability, expected] of [
+  ['running', noClock],
+  [undefined, noClock],
+  ['stopped', admitted],
+])
   traces['orphan SID ' + availability] = [
-    [observe(100, [{ ...running('x', 90), availability }]), noClock, req],
+    [observe(100, [{ ...running('x', 90), availability }], [], { slots: 1 }), expected, req],
   ];
 // The exporter folds prior and hysteresis into the bounds; the errors only widen the interval.
 for (const [band, edges, rows, pricing] of [
@@ -1101,18 +1105,14 @@ checkTest('sealed plan task', async () => {
   const { denied } = await planFixture(changesPlan, { id: otherId });
   await denied();
 });
-if (historicalPath)
-  checkTest('sealed plan historical APPROVE', async () => {
-    const historical = parse(readFileSync(historicalPath));
-    const { f, check } = await planFixture(
-      { ...changesPlan, seal: historical.seal, rulings: [] },
-      { brief: readFileSync(historical.brief, 'utf8') },
-    );
-    deepEqual(
-      [(await check()).reason, hash(f.row.shadow.grants[0].intent.brief)],
-      ['admit', historical.digest],
-    );
+checkTest('sealed plan APPROVE', async () => {
+  const { check } = await planFixture({
+    ...changesPlan,
+    seal: [...changesSeal.slice(0, 5), 'APPROVE'],
+    rulings: [],
   });
+  equal((await check()).reason, 'admit');
+});
 checkTest('sealed plan CHANGES writer and isolated dispatch', async () => {
   const plan = { ...changesPlan },
     { f, request, check, denied } = await planFixture(plan);
@@ -1754,6 +1754,12 @@ checkTest('spare capacity replay and first settlement', async () => {
       reason,
       name,
     );
+  const ran = { kind: 'no-effect', fenced: true };
+  equal(
+    (await f.check(dispositionAt(input, grant, ran))).grants[0].receipt,
+    undefined,
+    'a grant that ran has effect',
+  );
   const settled = { ...grant, spent: 35, receipt: { binding: grant.binding, ...terminal } };
   deepEqual(await ask(dispositionAt(input, grant, terminal)), { reason: replayed, grants: [settled] });
   deepEqual(f.row.shadow.grants, [settled]);
