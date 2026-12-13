@@ -22,6 +22,7 @@ export function helm(host, credential) {
       checkedReply: (...args) => host.checkedReply?.(...args),
       native,
       permits,
+      workspace: disk?.root,
     }),
     write: (expected, row, successor) =>
       (row?.kind === 'task' ? launched : listed).write(expected, row, successor),

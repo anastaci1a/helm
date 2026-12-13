@@ -28,6 +28,8 @@ import {
   plain,
   positive,
   receive,
+  reportFolder,
+  reportTemplate,
   requireThat,
   scopeOf,
   settled,
@@ -245,7 +247,7 @@ function planMatches(plan, actor, brief, scope) {
 const agent = {
   runAs: 'agent',
   directory: 'worktrees/NAME',
-  writable: ['feedback/issues/ISSUE-NAME', 'cache/scratch/NAME', 'feedback/lead/inbox/NAME.txt'],
+  writable: [reportTemplate, 'cache/scratch/NAME', 'feedback/lead/inbox/NAME.txt'],
 };
 const levels = { __proto__: null, 1: agent, 2: agent, 3: agent };
 function admission(
@@ -577,8 +579,9 @@ function workspaceDisk(disk, root, source) {
   } catch {}
   return unknownHost;
 }
-/** Checks a task row: only the lead creates it, its declaration is frozen, terminal states need a receipt. */
-export function taskRow(row, prior, actor) {
+/** Checks a task row: only the lead creates it, with a report folder no other task holds; its declaration is
+ * frozen, terminal states need a receipt. */
+export function taskRow(row, prior, actor, root, records) {
   requireThat(
     row.kind === 'task' &&
       actor.role === 'lead' &&
@@ -586,7 +589,13 @@ export function taskRow(row, prior, actor) {
       row.owner === actor.worker &&
       row.parent === undefined,
   );
-  if (!valid(taskShape, row) || (prior && !same(prior.declaration, row.declaration)))
+  const folder = !prior && reportFolder(row.declaration);
+  if (
+    !valid(taskShape, row) ||
+    (prior
+      ? !same(prior.declaration, row.declaration)
+      : !folder || records.some(other => other.kind === 'task' && reportFolder(other.declaration) === folder))
+  )
     throw Error('invalid task declaration or state');
   if (
     row.state !== prior?.state &&

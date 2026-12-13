@@ -1,8 +1,14 @@
 // Agent steering (part 3): what helm reads from a running agent and how it answers. `stop` captures a Stop
-// reply into incidents and HOLD; `judge` settles the shadow judge. Saves only judgments, HOLD and incident
-// rows. Imports only core.
+// reply into incidents and HOLD; `judge` settles the shadow judge; `file` reads a task's report-back.
+// Saves only judgments, HOLD and incident rows. Imports only core.
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import {
+  hash,
+  regular,
+  reportFolder,
+  withFile,
   canonical,
   checkedEvidence,
   digest,
@@ -22,10 +28,101 @@ import {
 const operatorHold = /(?<![\p{L}\p{M}\p{N}])HOLD(?![\p{L}\p{M}\p{N}])/iu;
 const signal =
   /\b(?:I will|I['’]ll|promise|fault|failure|error|workaround|incident|question|decision|decided|failed)\b|\?/i;
+// Report-back: the agent writes JSON lines to filings.jsonl in its report folder under the workspace. Each
+// line becomes at most one incident row; a task's filing rows stay within filingCap UTF-8 bytes as staged
+// (`save` then adds `revision`). The cap ends the channel for good: later lines are dropped and one over-cap
+// row shows it. A last line needs no newline; blank lines are skipped.
+const filingCap = 65536,
+  bytesOf = row => Buffer.byteLength(JSON.stringify(row)),
+  statuses = /^(?:DONE|READY FOR REVIEW|PAUSED|WORKING)\b/;
+/** Stages the task's new filings as incident rows; never edits a row, sets HOLD or changes task state. */
+function filings(workspace, task, rows, stageOnce, entries) {
+  if (!text(workspace)) return;
+  const report = reportFolder(task.declaration);
+  // `used` counts the bytes of the task's filing rows, stored and staged; `note` stages a row within the cap.
+  let used = 0,
+    size,
+    content;
+  for (const row of rows.values()) if (row.source === 'filings') used += bytesOf(row);
+  const over = () =>
+    stageOnce(entries, incident(task, ['filings', 'cap'], { source: 'filings', reason: 'filings over cap' }));
+  const note = (identity, evidence) => {
+    const row = incident(task, ['filings', ...identity], { source: 'filings', ...evidence });
+    if (!stageOnce(entries, row) || (used += bytesOf(row)) <= filingCap) return true;
+    entries.pop();
+    over();
+  };
+  if (!report) return note(['unbound'], { reason: 'filings unreadable' });
+  // Open the folder without following a link and check its real path, then read at most filingCap bytes of
+  // filings.jsonl, a regular file with one link. A missing file is no filing yet; any other failure is noted.
+  const folder = join(workspace, report);
+  try {
+    const dir = openSync(folder, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+    try {
+      requireThat(realpathSync('/proc/self/fd/' + dir) === folder);
+      content = withFile('/proc/self/fd/' + dir + '/filings.jsonl', constants.O_NONBLOCK, fd => {
+        const stat = fstatSync(fd),
+          buffer = Buffer.alloc(filingCap);
+        requireThat(regular(stat));
+        size = stat.size;
+        return buffer.subarray(0, readSync(fd, buffer, 0, filingCap, 0)).toString();
+      });
+    } finally {
+      closeSync(dir);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') note([error.code ?? 'unreadable'], { reason: 'filings unreadable' });
+    return;
+  }
+  if (size > filingCap) over();
+  // A filing names its own task, a known type and a text; a status starts with a status word; an incident or
+  // workaround refers to a row and carries exactly one of `defect` and `notADefect`. Other lines count as one
+  // unreadable row, keyed by their joint hash.
+  const owned = value => value === undefined || rows.has(value),
+    unreadable = [];
+  const shape = {
+    task: id => id === task.id,
+    type: type => ['status', 'incident', 'workaround', 'defect'].includes(type),
+    text,
+    ref: owned,
+    defect: owned,
+    notADefect: value => value === undefined || fields(value, { reason: text, evidence: text }),
+  };
+  for (const line of content.split('\n').filter(Boolean)) {
+    let filing;
+    try {
+      filing = JSON.parse(line);
+    } catch {}
+    if (
+      !fields(filing, shape) ||
+      (filing.type === 'status' && !statuses.test(filing.text)) ||
+      (['incident', 'workaround'].includes(filing.type) &&
+        (!filing.ref || !filing.defect === !filing.notADefect))
+    )
+      unreadable.push(line);
+    else if (!note([hash(line)], { reason: 'filing', filing })) return;
+  }
+  if (unreadable.length)
+    note(['unreadable', hash(unreadable.join('\n'))], {
+      reason: 'unreadable filing',
+      lines: unreadable.length,
+    });
+}
 /** Returns the steering verbs over its scoped engine and the host calls steering makes. */
-export function steering(e, { root, identity, checkedReply, native, permits }) {
-  const { enter, edit, retry } = e.as('steering');
+export function steering(e, { root, identity, checkedReply, native, permits, workspace }) {
+  const { enter, edit, retry, transaction } = e.as('steering');
   return {
+    /** Reads task `id`'s report folder into incident rows and saves them; returns the rows it staged, none
+     * without a task row. */
+    file: id =>
+      transaction('file', [id], async ([id], { rows, save, stageOnce }, actor) => {
+        const task = rows.get(id),
+          entries = [];
+        requireThat(id === actor.task);
+        if (task?.kind === 'task') filings(workspace, task, rows, stageOnce, entries);
+        if (entries.length) await save(entries);
+        return entries;
+      }),
     /** Captures one Stop reply into incidents and HOLD, bound to the checked turn. */
     stop: (id, replyId, reply) =>
       enter('stop', context => {

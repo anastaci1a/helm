@@ -1,6 +1,6 @@
-// Agent steering tests: Stop capture, HOLD and the shadow judge.
+// Agent steering tests: Stop capture, HOLD, the shadow judge and report-back filings.
 import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { setImmediate as drain } from 'node:timers/promises';
 import {
   account,
@@ -452,5 +452,47 @@ checkTest('shadow Stop and judge receipts bind protocol, scope, turn and cut', a
     });
     deepEqual(await x.judge(), unavailable);
   }
+});
+// Report-back: one filing line is one incident row; nothing else in the book changes, and the cap holds.
+checkTest('file reads a task report folder into insert-only incident rows', async () => {
+  const f = await enrolledFixture(),
+    root = mkdtempSync(workspace() + '/ws-'),
+    folder = root + '/feedback/issues/0-agent',
+    lines = (...rows) => writeFileSync(folder + '/filings.jsonl', rows.map(stringify).join('\n') + '\n');
+  const file = () => f.bind().file(taskId),
+    reasons = rows => rows.map(row => row.reason),
+    before = f.row;
+  mkdirSync(folder, { recursive: true });
+  f.host.disk = { ...f.host.disk, root };
+  const done = { task: taskId, type: 'status', text: 'DONE feedback/issues/0-agent/RESULT.md@abc' };
+  lines(
+    done,
+    { ...done, text: 'finished' },
+    { ...done, task: 'task:other' },
+    { ...done, type: 'workaround' },
+  );
+  deepEqual(reasons(await file()), ['filing', 'unreadable filing']);
+  deepEqual([f.row, (await file()).length], [before, 0]);
+  rmSync(folder, { recursive: true });
+  symlinkSync(root, folder);
+  deepEqual(reasons(await file()), ['filings unreadable']);
+  rmSync(folder);
+  mkdirSync(folder);
+  lines(
+    ...Array.from({ length: 400 }, (_, index) => ({ ...done, text: 'WORKING ' + 'é'.repeat(200) + index })),
+  );
+  const flood = await file(),
+    stored = f.book.rows.filter(row => row.source === 'filings' && row.reason !== 'filings over cap');
+  equal(flood.filter(row => row.reason === 'filings over cap').length, 1);
+  equal(
+    stored.reduce((sum, row) => sum + Buffer.byteLength(stringify({ ...row, revision: undefined })), 0) <=
+      65536,
+    true,
+  );
+  deepEqual([f.row, (await file()).length], [before, 0]);
+  const revision = f.rev;
+  f.host.disk = undefined;
+  deepEqual([await file(), f.rev], [[], revision]);
+  await denied(f.bind({ role: 'worker', subject: agent }).file(taskId));
 });
 runCases();

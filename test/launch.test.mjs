@@ -1068,6 +1068,25 @@ for (const [name, span, used] of [
     f.host.version = version;
     deepEqual(await launch(f, req, input), granted);
   });
+checkTest('a new task needs an issue, a name and a report folder no other task holds', async () => {
+  for (const legacy of [[], [{ ...shadowTask, id: 'task:legacy', declaration: { scope: 'proof' } }]]) {
+    const f = await enrolledFixture([task, ...legacy]),
+      launch = { ...lead, ...onOther };
+    await f.enroll(undefined, undefined, launch);
+    const create = declaration => f.write(f.rev, { ...task, id: otherId, declaration }, launch);
+    for (const declaration of [
+      { scope: 'proof' },
+      { ...proof, issue: 'x' },
+      { ...proof, name: '../x' },
+      proof,
+    ])
+      await rejects(create(declaration), /invalid task declaration/);
+    const revision = f.rev;
+    equal(await create({ ...proof, name: 'other.1' }), revision + 1);
+    for (const row of legacy)
+      equal(await f.write(f.rev, { ...row, state: 'paused' }, { task: row.id }), revision + 2);
+  }
+});
 checkTest(
   'a grant carries the level of its tier for the launch to apply; a tier without a row gets the restricted level',
   async () => {

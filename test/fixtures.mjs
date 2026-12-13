@@ -27,7 +27,7 @@ export const taskId = 'task:1',
   questionId = 'question:1',
   agent = 'agent';
 export const worker = { role: 'worker', subject: agent };
-export const proof = { scope: 'proof' },
+export const proof = { scope: 'proof', issue: '0', name: 'agent' },
   task = { id: taskId, kind: 'task', state: 'declared', owner: agent, declaration: proof };
 export const promiseId = 'promise:1';
 export const question = { id: questionId, kind: 'question', state: 'open', opened: 0, default: 'continue' };
@@ -437,8 +437,8 @@ export async function withDiskLock(f, run, pending) {
   }
 }
 export const otherId = 'task:other',
-  otherTask = { ...shadowTask, id: otherId },
-  foreign = { ...approval, parent: otherId },
+  otherTask = { ...shadowTask, id: otherId, declaration: { ...shadowTask.declaration, name: 'other' } },
+  foreign = { ...approval, parent: otherId, declaration: otherTask.declaration },
   onOther = { task: otherId };
 export const cached = { ...resultHold, correction: null },
   order = ['write', 'file-sync', 'rename', 'directory-sync'];

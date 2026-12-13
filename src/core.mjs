@@ -51,6 +51,15 @@ export const canonical = (_, value) =>
       )
     : value;
 export const text = value => typeof value === 'string' && Boolean(value);
+// A task's report folder under the workspace, from its frozen issue and name; the `agent` level grants
+// the template.
+export const reportTemplate = 'feedback/issues/ISSUE-NAME',
+  reportFolder = ({ issue, name } = {}) =>
+    text(issue) &&
+    text(name) &&
+    /^\d+$/.test(issue) &&
+    /^[a-z0-9][\w.-]*$/i.test(name) &&
+    reportTemplate.replace('ISSUE', issue).replace('NAME', name);
 export const requireThat = (allowed, message = 'scope unavailable') => {
   if (!allowed) throw Error(message);
 };

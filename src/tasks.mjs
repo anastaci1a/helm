@@ -63,6 +63,7 @@ const budgets = {
   read: 500,
   check: 500,
   stop: 500,
+  file: 500,
   judge: 1000,
   act: 1000,
 };
@@ -142,7 +143,8 @@ const rowRule = (row, prior, actor, root) =>
 function rowBook({ rows: records, revision, owner }, actor, publish) {
   const owned = row => boundTask(row) === actor.task;
   const rows = new Map(records.filter(owned).map(row => [row.id, row]));
-  const stageOnce = (entries, row) => !rows.has(row.id) && entries.push(row);
+  const stageOnce = (entries, row) =>
+    !rows.has(row.id) && !entries.some(entry => entry.id === row.id) && entries.push(row);
   const cas = expected => requireThat(expected === revision, 'revision conflict');
   async function save(entries, final) {
     const inserted = entries.filter(row => !rows.has(row.id));
@@ -179,7 +181,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
       root = rows.get(actor.task);
     if (row.owner && row.owner !== actor.worker && row.owner === read(row.id)?.owner) row.owner = prior.owner;
     const isTask = row.kind === 'task';
-    rule(row, prior, actor, root);
+    rule(row, prior, actor, root, records);
     if (row.kind === 'promise') {
       const { type, state, artifact } = row;
       const changed = key => !same(prior?.[key], row[key]);
@@ -412,7 +414,7 @@ function importBook(legacy, owner, registration, judgeAt) {
 }
 const roles = new Map(
   Object.entries({
-    lead: 'read write check expire act release',
+    lead: 'read write check expire act release file',
     worker: 'read write act',
     reviewer: 'write',
     hook: 'expire stop',
