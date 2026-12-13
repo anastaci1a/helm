@@ -29,6 +29,7 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
   mkdirSync(folder, { recursive: true });
   const append = (text, end = '\n') =>
     appendFileSync(folder + '/filings.jsonl', stringify({ task: taskId, type: 'status', text }) + end);
+  writeFileSync(f.host.root + '/launched', '');
   put(f.host.root + '/registration.json', {
     owner: [lead.project, lead.lead],
     cut: f.archive().cut,

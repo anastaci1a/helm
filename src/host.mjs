@@ -1,0 +1,180 @@
+// Helm's live host over ROOT: the registration, the attested LEAD and the sessionsation listings, shared by
+// stop.mjs and the launch entry, whose cut carries the caller's state, events and usage observations. `node
+// HELM/src/host.mjs ROOT WORKSPACE < CUT` declares, approves and checks one launch as LEAD, first on a
+// private copy of ROOT; only a copy that admits is repeated on ROOT, and a dry cut stops at the copy. It
+// prints the result as one JSON line; exit 0 admits, 1 refuses, 2 holds.
+import { execFileSync } from 'node:child_process';
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { digest, hash, inode, requireThat } from './core.mjs';
+import { helm } from './helm.mjs';
+/** Runs one read-only `sessionsation api` command and returns its result; any reply size is read whole. */
+export const api = (...args) => {
+  const { ok, result } = JSON.parse(
+    execFileSync('sessionsation', ['api', ...args], { encoding: 'utf8', timeout: 2000, maxBuffer: Infinity }),
+  );
+  requireThat(ok, 'sessionsation api ' + args[0] + ' not ok');
+  return result;
+};
+export const lead = caller => caller.lead && !caller.sandboxed;
+const json = (root, name) => JSON.parse(readFileSync(join(root, name), 'utf8'));
+// ROOT/launched: one session id per line, appended before its task row, so a row stays registered before
+// its session is listed and after it leaves the listings.
+const launched = root => readFileSync(join(root, 'launched'), 'utf8').split('\n').filter(Boolean);
+/** The live host: owner, cut and roster from ROOT, one task per listed or launched worker, the attested
+ * caller as LEAD; a credential is the task id and the bindings its verb needs. */
+export function liveHost(root, workspace, caller, workers) {
+  const { owner, cut, roster } = json(root, 'registration.json');
+  const tasks = new Map(
+    [...workers, ...launched(root)].map(worker => ['task:' + worker, { worker, protocol: 'v1' }]),
+  );
+  return {
+    root,
+    identity: inode(root),
+    lock: inode(join(root, 'helm.lock')),
+    version: () => cut,
+    owners: new Map([
+      [
+        JSON.stringify(owner),
+        { cwd: workspace, aliases: new Map([[workspace, inode(workspace)]]), tasks, cut, roster },
+      ],
+    ]),
+    disk: { root: workspace },
+    authenticate: ({ task, ...binding }) =>
+      lead(caller()) && {
+        project: owner[0],
+        lead: owner[1],
+        task,
+        worker: tasks.get(task)?.worker,
+        role: 'lead',
+        subject: owner[1],
+        ...binding,
+      },
+  };
+}
+/** One launch on `root`: append the id, write the task and its approval once, then check with the cut's head
+ * and the observations taken before the deadline starts. */
+async function admit(root, workspace, me, cut, seen) {
+  const { id, account, scope, windows, head } = cut,
+    { finishedAt: now } = seen.disk,
+    task = 'task:' + id,
+    book = () => json(root, 'book-' + hash(JSON.stringify(json(root, 'registration.json').owner)) + '.json');
+  if (!launched(root).includes(id)) appendFileSync(join(root, 'launched'), id + '\n');
+  const host = liveHost(root, workspace, () => me, seen.ids),
+    [[, registration]] = host.owners,
+    names = Object.keys(windows).filter(name => windows[name]);
+  // The head's own bootstrap carries this cycle's pacing; the registered bootstrap keeps its judge.
+  const manifest = JSON.stringify({
+      roster: registration.roster,
+      policy: {
+        slots: cut.slots,
+        stallSeconds: cut.stallSeconds,
+        accounts: { [account]: { windows: Object.fromEntries(names.map(name => [name, windows[name]])) } },
+      },
+      judge: json(root, 'bootstrap-' + registration.cut).judge,
+    }),
+    revision = hash(manifest);
+  if (!existsSync(join(root, 'bootstrap-' + revision)))
+    writeFileSync(join(root, 'bootstrap-' + revision), manifest);
+  const decision = { owners: host.owners, roster: registration.roster, ...head, cut: revision };
+  decision.revision = digest([revision, head]);
+  const rows = book().rows,
+    grants = rows.flatMap(row => (row.shadow?.grants ?? []).map(grant => ({ ...grant, task: row.id }))),
+    ended = grants.filter(grant => cut.retired.includes(grant.id) && !grant.receipt),
+    held = new Set(grants.map(grant => grant.id)),
+    declaration = {
+      issue: cut.issue,
+      name: cut.name,
+      scope,
+      tier: cut.tier,
+      size: cut.size,
+      rateReview: { id: 'rate:' + account, rate: cut.rate },
+      accounts: { [account]: names },
+    };
+  const verbs = binding => helm(host, { task, ...binding });
+  if (!rows.some(row => row.id === task)) {
+    const row = { id: task, kind: 'task', state: 'declared', owner: id, declaration },
+      expected = await verbs().write(book().revision, row),
+      approval = { id: 'decision:' + id, kind: 'decision', parent: task, state: 'approved', declaration };
+    await verbs({ approval: digest([expected, approval]) }).write(expected, approval);
+  }
+  const request = { id, account, scope },
+    { state } = cut.input,
+    input = {
+      ...cut.input,
+      revision: decision.revision,
+      now,
+      pricedAt: cut.ts,
+      state: {
+        result: {
+          ...state.result,
+          sessions: state.result.sessions.map(s => (held.has(s.id) ? s : { ...s, visitor: true })),
+        },
+      },
+      source: { approval: 'decision:' + id, plan: null },
+      queueEligible: cut.queueEligible,
+      dispositions: new Map(ended.map(grant => [grant.id, { binding: grant.binding, kind: 'terminal' }])),
+    };
+  Object.assign(host, {
+    reservations: { root, identity: host.identity, lock: host.lock, current: () => decision },
+    observe: () => input,
+    disk: {
+      root: workspace,
+      source: 'allocated',
+      read: () => ({ boot: seen.disk.boot, now, sample: seen.disk }),
+    },
+  });
+  // Until Helm retires, a session LEAD retired with no open run ends its grant, observed on its own task.
+  for (const grant of ended)
+    await helm(host, { task: grant.task, observation: digest(null) }).check(grant.task);
+  return verbs({ observation: digest(request) }).check(task, request);
+}
+const admitted = ({ reason }) => ['admit', 'existing-grant'].includes(reason);
+if (process.argv[1] === import.meta.filename) {
+  const [live, workspace] = process.argv.slice(2),
+    cut = JSON.parse(readFileSync(0, 'utf8')),
+    copy = mkdtempSync(join(live, 'dry-'));
+  let result;
+  try {
+    const me = api('caller');
+    requireThat(lead(me), 'caller is not an unsandboxed LEAD');
+    const startedAt = Date.now() / 1000,
+      du = execFileSync('du', ['-sB1', '-H', ...cut.exclude.map(path => '--exclude=' + path), workspace], {
+        encoding: 'utf8',
+        timeout: 45000,
+      });
+    const seen = {
+      ids: [...cut.input.state.result.sessions, ...api('archives')].map(session => session.id),
+      disk: {
+        root: workspace,
+        source: 'allocated',
+        boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+        complete: true,
+        bytes: +du.split('\t')[0],
+        startedAt,
+        finishedAt: Date.now() / 1000,
+      },
+    };
+    for (const name of readdirSync(live))
+      if (/^(book-|bootstrap-|registration|launched)/.test(name))
+        copyFileSync(join(live, name), join(copy, name));
+    writeFileSync(join(copy, 'helm.lock'), '');
+    result = await admit(copy, workspace, me, cut, seen);
+    if (admitted(result) && !cut.dry) result = await admit(live, workspace, me, cut, seen);
+  } catch ({ message }) {
+    result = { reason: 'unknown-host', error: message };
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+  console.log(JSON.stringify(result));
+  process.exitCode = admitted(result) ? 0 : /^unknown/.test(result.reason) ? 2 : 1;
+}

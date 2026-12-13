@@ -1,55 +1,17 @@
-// Helm's Stop-time entry (step H). LEAD's Stop hook runs `node HELM/src/stop.mjs ROOT WORKSPACE SECONDS`
-// with "asyncRewake": true, outside every agent sandbox. It files report folders through steering's `file`,
-// inside the engine and its lock, and reads no book itself. Workers come from sessionsation, never from the
-// book; the caller must be an unsandboxed LEAD by `sessionsation api caller`. Every SECONDS while it holds
-// ROOT/stop.json's token, it files each running session and each stopped one not settled since it stopped,
-// and stops at the first session that staged rows. New rows go to stderr with exit 2, which wakes LEAD's
-// model; each row is staged once, and each distinct failure text once until rows are next delivered. Texts
-// print as one-line ASCII JSON strings. It never prints a hook decision, so it blocks no session.
-import { execFileSync } from 'node:child_process';
+// Helm's Stop-time entry (step H). LEAD's Stop hook runs `node HELM/src/stop.mjs ROOT WORKSPACE SECONDS` with
+// "asyncRewake": true, outside every agent sandbox. It files report folders through steering's `file`, inside
+// the engine and its lock, and reads no book itself. Workers come from sessionsation and ROOT/launched, never
+// from the book; the caller must be an unsandboxed LEAD by `sessionsation api caller`. Every SECONDS while it
+// holds ROOT/stop.json's token, it files each running session and each stopped one not settled since it
+// stopped, and stops at the first session that staged rows. New rows go to stderr with exit 2, which wakes
+// LEAD's model; each row is staged once, and each distinct failure text once until rows are next delivered.
+// Texts print as one-line ASCII JSON strings. It never prints a hook decision, so it blocks no session.
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { inode, requireThat } from './core.mjs';
 import { helm } from './helm.mjs';
-/** Runs one read-only `sessionsation api` command and returns its result; any reply size is read whole. */
-const api = (...args) => {
-  const { ok, result } = JSON.parse(
-    execFileSync('sessionsation', ['api', ...args], { encoding: 'utf8', timeout: 2000, maxBuffer: Infinity }),
-  );
-  requireThat(ok, 'sessionsation api ' + args[0] + ' not ok');
-  return result;
-};
-const lead = caller => caller.lead && !caller.sandboxed;
-/** The live host: owner, cut and roster from ROOT, one task per sessionsation worker, the attested caller
- * as LEAD. */
-function liveHost(root, workspace, caller, workers) {
-  const { owner, cut, roster } = JSON.parse(readFileSync(join(root, 'registration.json'), 'utf8'));
-  const tasks = new Map(workers.map(worker => ['task:' + worker, { worker, protocol: 'v1' }]));
-  return {
-    root,
-    identity: inode(root),
-    lock: inode(join(root, 'helm.lock')),
-    version: () => cut,
-    owners: new Map([
-      [
-        JSON.stringify(owner),
-        { cwd: workspace, aliases: new Map([[workspace, inode(workspace)]]), tasks, cut, roster },
-      ],
-    ]),
-    disk: { root: workspace },
-    authenticate: task =>
-      lead(caller()) && {
-        project: owner[0],
-        lead: owner[1],
-        task,
-        worker: tasks.get(task)?.worker,
-        role: 'lead',
-        subject: owner[1],
-      },
-  };
-}
+import { api, lead, liveHost } from './host.mjs';
 // The marker ROOT/stop.json: { token, settled, errors }. A watcher polls only while it holds the token;
 // `claim` replaces the marker whole by rename, so a reader sees the old marker or the new one.
 const marker = root => join(root, 'stop.json');
@@ -78,7 +40,7 @@ export async function round(root, workspace, caller, { sessions, archives }, tok
   for (const [id, isStopped] of stopped) {
     if (settled.includes(id)) continue;
     try {
-      staged = await helm(host, 'task:' + id).file('task:' + id);
+      staged = await helm(host, { task: 'task:' + id }).file('task:' + id);
       if (isStopped) settled.push(id);
     } catch (error) {
       failure ??= error;

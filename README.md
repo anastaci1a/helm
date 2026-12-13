@@ -1,6 +1,7 @@
 # Helm
 
 - Parts over `src/core.mjs`: `launch.mjs` (task rows, `check`, `act`), `tasks.mjs` (engine, `read`, `write`, `hold`, `release`, `expire`), `steering.mjs` (`stop`, `judge`, `file`). `helm.mjs` joins them; `stop.mjs` is LEAD's Stop hook entry.
+- `host.mjs` is the live host and LEAD's launch entry.
 - `helm` authenticates before locking. Provision roots and owners.
 - `check` binds membership, head, policy and observations. Grants replay. Reset binds account, plan time, outcome and cycle.
 - Sync staging before helm.lock. Fence head, versions, books and deadline at rename. Unlock before directory sync.
@@ -15,5 +16,5 @@
 - Coalesce refreshes. Revoke walks and clear samples under lock on cleanup and restart.
 - `submitOnce(binding, plan, condition, signal)` binds grant, digest and plan to durable keys. Fence authorization, intent, deadline and target.
 - Lookup null is absent, undefined unknown. Stop assigned generation. Allocator seals fenced, preserved release.
-- Cutover proves provider overlap/restart, deployment occupancy, peer progress and 7,000 ms low-load U-R4 parity.
+- Cutover proves provider overlap/restart, deployment occupancy, peer progress and U-R4 receipt parity: a mismatched, ambiguous or foreign stop receipt reaches LEAD once, as the unknown result of LEAD's retire.
 - Format: `npx prettier@3.10.1 --print-width 110 --single-quote --arrow-parens avoid --write src test`.
