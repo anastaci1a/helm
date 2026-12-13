@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { halted } from './core.mjs';
 import { helm } from './helm.mjs';
 import { api, lead, liveHost } from './host.mjs';
 // The marker ROOT/stop.json: { token, settled, errors }. A watcher polls only while it holds the token;
@@ -31,7 +32,7 @@ export async function round(root, workspace, caller, { sessions, archives }, tok
   // Each listed session id, true when stopped. An id in both listings takes its state availability.
   const stopped = new Map([
     ...archives.map(({ id }) => [id, true]),
-    ...sessions.map(({ id, availability }) => [id, ['stopped', 'saved'].includes(availability)]),
+    ...sessions.map(({ id, availability }) => [id, halted(availability)]),
   ]);
   const host = liveHost(root, workspace, caller, [...stopped.keys()]),
     settled = held.settled.filter(id => stopped.get(id));

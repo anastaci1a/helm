@@ -90,6 +90,7 @@ export const approved = (task, decision) =>
   text(decision.approver) &&
   decision.state === 'approved' &&
   same(decision.declaration, task.declaration);
+export const halted = availability => ['stopped', 'saved'].includes(availability);
 export const settled = row => row?.kind === 'question' && ['answered', 'expired'].includes(row.state);
 export const scopeOf = ({ project, lead, task }) => [project, lead, task];
 const nativeValue = (proof, { key, grant, digest }) =>

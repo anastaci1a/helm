@@ -17,6 +17,7 @@ import {
   conflict,
   digest,
   expired,
+  halted,
   hash,
   headChanged,
   incident,
@@ -181,7 +182,7 @@ function clock(bindings, task, previous, { state, events, now }) {
             session.account_id === latest.get(id).account &&
             ((Number.isFinite(open.hook) && session.active_since === open.hook) ||
               ordered(open.window?.[0], session.active_since, open.window?.[1]))
-        : !session || session.availability === 'stopped';
+        : !session || halted(session.availability);
     })
   )
     return;
@@ -258,7 +259,7 @@ function admission(
   if (
     occupied >= policy.slots ||
     remaining <= 0 ||
-    (session && session.availability !== 'stopped') ||
+    (session && !halted(session.availability)) ||
     (occupied >= 6 &&
       (revert?.at >= operator || (queued && queueEligible !== true) || (occupied > 6 && coverage === 'lost')))
   )
@@ -357,7 +358,7 @@ function check(
   const { runs, latest, roster, amounts } = model;
   if (request)
     for (const { id, availability, visitor } of roster.values()) {
-      if (availability !== 'stopped' && !latest.has(id) && (visitor !== true || ids.has(id)))
+      if (!halted(availability) && !latest.has(id) && (visitor !== true || ids.has(id)))
         return hold('unknown-clock');
     }
   const windows = account => new Map(accounts?.[account]?.map(name => [name, meter(input, account, name)]));

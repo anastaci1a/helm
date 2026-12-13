@@ -208,6 +208,7 @@ const traces = {
     ...['a b', ['a'], 1].map(id => [firstObservation, 'reservation', request(id)]),
     [visitor, reserved, request('x')],
     [visitor, 'admit', req],
+    [observe(100, [{ ...stopped[0], id: 'x', availability: 'saved' }]), 'admit', request('x')],
   ],
   'invalid account and usage below the pace baseline are unknown policy': [
     [firstObservation, unknownPolicy, request('a', 0)],
@@ -305,8 +306,10 @@ const traces = {
     reserve,
     [poll([running('a', 109)], a1, sr), 'observed'],
     [poll(stopped, sr, a1, ['a', 'run_ended', 125]), observed(15)],
+    [poll([{ ...stopped[0], availability: 'saved' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
     [poll(runA, a1, sr, sr), noClock],
     [poll([running('a')], sr), noClock],
+    [poll([], a1), noClock],
   ],
   'clock rejects incomplete input': refusesClock(
     observe(130, {}),
@@ -741,11 +744,15 @@ Object.assign(cases, {
     equal(await act(retry, 'retire', replay), sealed);
   },
 });
-// A stopped session without a grant holds no slot; any other one holds the clock.
+// A halted (stopped or saved) session without a grant holds no slot; any other one holds the clock.
 for (const [availability, expected] of [
   ['running', noClock],
+  ['launching', noClock],
+  ['stale', noClock],
+  ['unavailable', noClock],
   [undefined, noClock],
   ['stopped', admitted],
+  ['saved', admitted],
 ])
   traces['orphan SID ' + availability] = [
     [observe(100, [{ ...running('x', 90), availability }], [], { slots: 1 }), expected, req],
