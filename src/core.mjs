@@ -75,7 +75,6 @@ export const taskShape = { declaration: Boolean, state: state => states.includes
 export const windowSeconds = { five_hour: 18000, seven_day: 604800 };
 export const assigned = (plan, { session, generation }) =>
   text(session) && text(generation) && valid({ session, generation, allocation: text }, plan);
-export const abandoned = ({ plan, input }) => plan?.kind === 'retire' && !assigned(plan, input ?? {});
 export const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export const incident = (task, identity, evidence) => ({
   id: 'incident:' + hash(JSON.stringify([task.id, ...identity])),

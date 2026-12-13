@@ -24,7 +24,6 @@ import {
 import { promisify, isDeepStrictEqual as same } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import {
-  abandoned,
   approved,
   bootstrap,
   busy,
@@ -168,7 +167,7 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
       (holder.id !== actor.task &&
         (refused || (grants?.length && grants.every(grant => grant.receipt?.kind === 'no-effect')))) ||
       ['closed', 'dropped'].includes(holder.state) ||
-      holder.actions?.some(action => action.grant && action.plan?.kind === 'retire' && !abandoned(action));
+      holder.actions?.some(action => action.plan?.kind === 'retire');
     return { ...row, owner: relinquished ? actor.lead : holder.owner };
   }
   /** Writes one row of the actor's task under its kind's rule; a signed review promotes a ready task. */

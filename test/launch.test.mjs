@@ -834,12 +834,7 @@ for (const [name, patch, declaration = {}, accepted = false] of [
       accepted,
     ),
   );
-for (const [mode, ...fields] of [
-  ['empty'],
-  ['removed'],
-  ['legacy', 'session', 'generation', 'allocation'],
-  ['main', null],
-]) {
+for (const mode of ['empty', 'removed']) {
   cases['retire seal on replay ' + mode] = async ({ f, act, intent, native }) => {
     const plan = retirePlan(resourcesFor(mode === 'empty' ? [] : ['a', 'b']));
     let root = null,
@@ -852,7 +847,7 @@ for (const [mode, ...fields] of [
       equal(step, undefined);
       issued++;
     };
-    const run = () => act(mode === 'main' ? { kind: 'retire' } : generation);
+    const run = () => act(generation);
     const { helm: main } = await import(
       'data:text/javascript,' +
         encodeURIComponent(git('show', '39c7958cc7dfcb4222b6d948da24c14fe7137778:src/helm.mjs'))
@@ -861,31 +856,6 @@ for (const [mode, ...fields] of [
     await rejects(run(), /restart/);
     delete f.host.open;
     deepEqual(intent().plan, plan);
-    if (fields.length) {
-      const original = f.book,
-        survivor = f.path + '.b';
-      put(survivor, 'unsaved');
-      plan.resources.shift();
-      native.lookup = native.retire = () => {
-        issued++;
-        return null;
-      };
-      for (const field of fields) {
-        const book = structuredClone(original),
-          [old] = book.rows[0].actions;
-        if (field) {
-          delete old.plan[field];
-          put(f.path, book);
-        }
-        equal(await act(generation, 'fresh'), undefined);
-        issued = 0;
-        deepEqual(
-          [intent('fresh')?.plan, await run(), issued, f.read(survivor), intent()],
-          [plan, 'refused', 0, 'unsaved', old],
-        );
-      }
-      return;
-    }
     for (stopped of ['wrong', plan.generation]) equal(await run(), undefined);
     equal(issued, 1);
     for (root of ['cleaned', sha('wrong')]) equal(await run(), undefined);

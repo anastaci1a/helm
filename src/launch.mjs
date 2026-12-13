@@ -9,7 +9,6 @@ import { join } from 'node:path';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual as same } from 'node:util';
 import {
-  abandoned,
   approved,
   assigned,
   bootstrap,
@@ -724,7 +723,6 @@ export function launch(e, { root, disk, observe, native: bridge, permits }) {
           requireThat(!action || (same(action.grant, grant) && (!action.key || same(action.key, key))));
           let intent = action ?? { id: actionId, key, grant, digest: inputHash, input: snapshot };
           requireThat(intent.digest === inputHash, 'action input changed');
-          if (abandoned(intent)) return 'refused';
           const terminal = receipt => kind !== 'retire' || (intent.plan && receipt === digest(intent.plan));
           if (intent.receipt != null) return terminal(intent.receipt) ? intent.receipt : undefined;
           const adapter = bridge(actor);
@@ -761,9 +759,7 @@ export function launch(e, { root, disk, observe, native: bridge, permits }) {
             );
           if (
             protectedAction &&
-            actions.some(
-              item => item !== action && item.plan != null && item.receipt == null && !abandoned(item),
-            )
+            actions.some(item => item !== action && item.plan != null && item.receipt == null)
           )
             return;
           let receipt = action ? await call('lookup', []) : null;
