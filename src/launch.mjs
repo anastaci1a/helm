@@ -38,6 +38,7 @@ import {
   text,
   unknownHost,
   valid,
+  voided,
   windowSeconds,
 } from './core.mjs';
 const diskOverrun = Symbol('disk.cap');
@@ -573,7 +574,10 @@ export function taskRow(row, prior, actor, root, records) {
     !valid(taskShape, row) ||
     (prior
       ? !same(prior.declaration, row.declaration)
-      : !folder || records.some(other => other.kind === 'task' && reportFolder(other.declaration) === folder))
+      : !folder ||
+        records.some(
+          other => other.kind === 'task' && !voided(other) && reportFolder(other.declaration) === folder,
+        ))
   )
     throw Error('invalid task declaration or state');
   if (

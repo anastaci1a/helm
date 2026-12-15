@@ -61,8 +61,8 @@ export function liveHost(root, workspace, caller, workers) {
       },
   };
 }
-/** One launch on `root`: append the id, write the task and its approval once, then check with the cut's head
- * and the observations taken before the deadline starts. */
+/** One launch on `root`: append the id, end ended grants, write the task and its approval once, then check
+ * with the cut's head and the observations taken before the deadline starts. */
 async function admit(root, workspace, me, cut, seen) {
   const { id, account, scope, windows, head } = cut,
     { finishedAt: now } = seen.disk,
@@ -89,7 +89,14 @@ async function admit(root, workspace, me, cut, seen) {
   decision.revision = digest([revision, head]);
   const rows = book().rows,
     grants = rows.flatMap(row => (row.shadow?.grants ?? []).map(grant => ({ ...grant, task: row.id }))),
-    ended = grants.filter(grant => cut.retired.includes(grant.id) && !grant.receipt),
+    // LEAD's retire ends a grant. One no listed or archived session took within the hour ends with no effect:
+    // its launch is past sessionsation's pre-spawn deadline (at most 1800 s), so it can never run.
+    proof = ({ id, at, receipt }) =>
+      !receipt &&
+      (cut.retired.includes(id)
+        ? { kind: 'terminal' }
+        : now - at > 3600 && !seen.ids.includes(id) && { kind: 'no-effect', fenced: true }),
+    ended = grants.filter(proof),
     held = new Set(grants.map(grant => grant.id)),
     declaration = {
       issue: cut.issue,
@@ -100,13 +107,6 @@ async function admit(root, workspace, me, cut, seen) {
       rateReview: { id: 'rate:' + account, rate: cut.rate },
       accounts: { [account]: names },
     };
-  const verbs = binding => helm(host, { task, ...binding });
-  if (!rows.some(row => row.id === task)) {
-    const row = { id: task, kind: 'task', state: 'declared', owner: id, declaration },
-      expected = await verbs().write(book().revision, row),
-      approval = { id: 'decision:' + id, kind: 'decision', parent: task, state: 'approved', declaration };
-    await verbs({ approval: digest([expected, approval]) }).write(expected, approval);
-  }
   const request = { id, account, scope },
     { state } = cut.input,
     input = {
@@ -122,7 +122,7 @@ async function admit(root, workspace, me, cut, seen) {
       },
       source: { approval: 'decision:' + id, plan: null },
       queueEligible: cut.queueEligible,
-      dispositions: new Map(ended.map(grant => [grant.id, { binding: grant.binding, kind: 'terminal' }])),
+      dispositions: new Map(ended.map(grant => [grant.id, { binding: grant.binding, ...proof(grant) }])),
     };
   Object.assign(host, {
     reservations: { root, identity: host.identity, lock: host.lock, current: () => decision },
@@ -133,9 +133,16 @@ async function admit(root, workspace, me, cut, seen) {
       read: () => ({ boot: seen.disk.boot, now, sample: seen.disk }),
     },
   });
-  // Until Helm retires, a session LEAD retired with no open run ends its grant, observed on its own task.
+  // Until Helm retires, ended grants are observed on their own tasks before this task takes its folder.
   for (const grant of ended)
     await helm(host, { task: grant.task, observation: digest(null) }).check(grant.task);
+  const verbs = binding => helm(host, { task, ...binding });
+  if (!rows.some(row => row.id === task)) {
+    const row = { id: task, kind: 'task', state: 'declared', owner: id, declaration },
+      expected = await verbs().write(book().revision, row),
+      approval = { id: 'decision:' + id, kind: 'decision', parent: task, state: 'approved', declaration };
+    await verbs({ approval: digest([expected, approval]) }).write(expected, approval);
+  }
   return verbs({ observation: digest(request) }).check(task, request);
 }
 const admitted = ({ reason }) => ['admit', 'existing-grant'].includes(reason);

@@ -49,6 +49,7 @@ import {
   unavailable,
   unknownHost,
   valid,
+  voided,
   withFile,
 } from './core.mjs';
 const retries = [expired, busy, unknownHost];
@@ -162,10 +163,8 @@ function rowBook({ rows: records, revision, owner }, actor, publish) {
         task => task.kind === 'task' && task.declaration.defects?.[actor.task]?.[id] === true,
       ) ?? rows.get(actor.task);
     if (holder.id === actor.task && row.owner && row.owner !== holder.owner) return row;
-    const { refused, grants } = holder.shadow ?? {};
     const relinquished =
-      (holder.id !== actor.task &&
-        (refused || (grants?.length && grants.every(grant => grant.receipt?.kind === 'no-effect')))) ||
+      (holder.id !== actor.task && (holder.shadow?.refused || voided(holder))) ||
       ['closed', 'dropped'].includes(holder.state) ||
       holder.actions?.some(action => action.plan?.kind === 'retire');
     return { ...row, owner: relinquished ? actor.lead : holder.owner };

@@ -1,8 +1,10 @@
 // Live host tests: a launched row stays registered before its session is listed; the launch entry checks a
 // private copy first, writes the task, its approval and the grant on ROOT only when the copy admits, leaves
-// ROOT unchanged on a dry or refused cut, and ends the grant of a session LEAD retired.
+// ROOT unchanged on a dry or refused cut, and ends the grant of a session LEAD retired or of a launch no
+// session took within the hour.
 import { deepEqual, equal, rejects } from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { claim, round } from '../src/stop.mjs';
 import {
   account,
@@ -12,6 +14,8 @@ import {
   lead,
   put,
   roster,
+  running,
+  stoppedSession,
   stringify,
   task,
   test,
@@ -45,13 +49,14 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
       resets_at: now + 999,
       used_percent: 0,
     },
+    journal = [],
     observed = (sessions = [], current = true) => ({
       state: { result: { snapshot: { observed_at: now - 10, fresh: true, current }, sessions } },
       events: {
         result: {
           cut: { epoch: 'one', oldest: { seq: 1 }, open_gaps: [], dropped: null },
-          cursor: 0,
-          events: [],
+          cursor: journal.length,
+          events: journal,
           gap: false,
           more: false,
         },
@@ -62,14 +67,14 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   put(f.path, { owner: [lead.project, lead.lead], revision: 0, rows: [] });
   writeFileSync(root + '/launched', '');
   mkdirSync(bin + '/ws');
-  writeFileSync(bin + '/du', "#!/bin/sh\nprintf '1024\\tws\\n'\n");
+  writeFileSync(bin + '/du', "#!/bin/sh\nsleep ${DU_SLEEP:-0}\nprintf '1024\\tws\\n'\n");
   writeFileSync(
     bin + '/sessionsation',
     '#!/bin/sh\ncase $2 in caller) echo \'{"ok":true,"result":{"lead":true}}\';; *) echo \'{"ok":true,"result":[]}\';; esac\n',
   );
   chmodSync(bin + '/du', 0o755);
   chmodSync(bin + '/sessionsation', 0o755);
-  const cut = (patch, sessions, current) => {
+  const cut = (patch, sessions, current, run = execFileSync) => {
     const env = { ...process.env, PATH: bin + ':' + process.env.PATH },
       input = stringify({
         id: 's1',
@@ -79,14 +84,14 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
         scope: 'proof',
         tier: 3,
         size: 3600,
-        rate: 36,
+        rate: 1,
         windows: {
           seven_day: { baseline: 0, edges: [18.75, 25], until: now + 999, cycle: 'week' },
           five_hour: null,
         },
         head: { operator: 0, revert: null, coverage: 'healthy', queued: false },
         queueEligible: false,
-        slots: 4,
+        slots: 8,
         stallSeconds: 20,
         ts: now,
         input: observed(sessions, current),
@@ -98,7 +103,7 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
       return [
         0,
         JSON.parse(
-          execFileSync(process.execPath, [import.meta.dirname + '/../src/host.mjs', root, bin + '/ws'], {
+          run(process.execPath, [import.meta.dirname + '/../src/host.mjs', root, bin + '/ws'], {
             input,
             env,
             encoding: 'utf8',
@@ -133,4 +138,40 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
     ]);
   deepEqual(retire('running'), [2, 'unknown-clock']);
   deepEqual(retire('stopped'), [0, 'admit']);
+  // Orphans: the host admits after its caller was killed, the gate refuses the printed admit, or assign fails
+  // before its register row. No session takes the grant: it keeps its slot and folder while its launch could
+  // still spawn, then ends with no effect, while a session's grant of the same age stays until LEAD retires it.
+  const dry = () => readdirSync(root).some(name => name.startsWith('dry-')),
+    caller =
+      "process.stdin.pipe(require('child_process').spawn(process.execPath, process.argv.slice(1)).stdin)",
+    killed = (node, args, options) => {
+      Object.assign(options, { timeout: 500, killSignal: 'SIGKILL' }).env.DU_SLEEP = '1';
+      const { signal } = spawnSync(node, ['-e', caller + ';setInterval(Date, 1e3)', ...args], options),
+        outlived = dry();
+      while (dry()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      return stringify({ reason: [signal, outlived] });
+    },
+    hook = { session_id: 's6', provider: 'claude', source: 'hook' },
+    receipts = () =>
+      JSON.parse(bytes())
+        .rows.flatMap(row => row.shadow?.grants ?? [])
+        .map(grant => grant.id + ':' + (grant.receipt?.kind ?? 'open'))
+        .join(' ');
+  deepEqual(cut({ id: 's3', name: 'killed' }, [], true, killed), [0, ['SIGKILL', true]]);
+  for (const [id, name] of Object.entries({ s4: 'refused', s5: 'unassigned', s6: 'worker' }))
+    deepEqual(cut({ id, name }), [0, 'admit']);
+  deepEqual(cut({ id: 's7', name: 'next', slots: 5 }), [1, 'reservation']);
+  deepEqual(cut({ id: 's7', name: 'killed' }), [2, 'unknown-host']);
+  journal.push({ ...hook, seq: 1, kind: 'session_started', at: now - 20, detail: { source: 'startup' } });
+  const aged = JSON.parse(bytes()),
+    taken = [stoppedSession('s2'), running('s6', now - 20)];
+  for (const grant of aged.rows.flatMap(row => row.shadow?.grants ?? [])) grant.at -= 3601;
+  put(f.path, aged);
+  deepEqual(cut({ id: 's7', name: 'killed', slots: 3 }, taken), [0, 'admit']);
+  equal(receipts(), 's1:terminal s2:open s3:no-effect s4:no-effect s5:no-effect s6:open s7:open');
+  deepEqual(cut({ id: 's8', name: 'last', slots: 3 }, taken), [1, 'reservation']);
+  journal.push({ ...hook, seq: 2, kind: 'session_ended', at: now - 15, detail: { reason: 'exit' } });
+  taken[1] = stoppedSession('s6');
+  deepEqual(cut({ id: 's8', name: 'last', slots: 3, retired: ['s6'] }, taken), [0, 'admit']);
+  equal(receipts(), 's1:terminal s2:open s3:no-effect s4:no-effect s5:no-effect s6:terminal s7:open s8:open');
 });

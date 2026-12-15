@@ -91,6 +91,9 @@ export const approved = (task, decision) =>
   decision.state === 'approved' &&
   same(decision.declaration, task.declaration);
 export const halted = availability => ['stopped', 'saved'].includes(availability);
+// A task whose every grant ended with no effect never ran: it holds neither its report folder nor defects.
+export const voided = ({ shadow }) =>
+  shadow?.grants?.length > 0 && shadow.grants.every(grant => grant.receipt?.kind === 'no-effect');
 export const settled = row => row?.kind === 'question' && ['answered', 'expired'].includes(row.state);
 export const scopeOf = ({ project, lead, task }) => [project, lead, task];
 const nativeValue = (proof, { key, grant, digest }) =>
