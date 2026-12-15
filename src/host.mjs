@@ -17,10 +17,10 @@ import {
 import { join } from 'node:path';
 import { digest, hash, inode, requireThat } from './core.mjs';
 import { helm } from './helm.mjs';
-/** Runs one read-only `sessionsation api` command and returns its result; any reply size is read whole. */
+/** Returns one read-only `sessionsation api` result, read whole, within 20 s: its host stalls reach 12 s. */
 export const api = (...args) => {
   const { ok, result } = JSON.parse(
-    execFileSync('sessionsation', ['api', ...args], { encoding: 'utf8', timeout: 2000, maxBuffer: Infinity }),
+    execFileSync('sessionsation', ['api', ...args], { encoding: 'utf8', timeout: 2e4, maxBuffer: Infinity }),
   );
   requireThat(ok, 'sessionsation api ' + args[0] + ' not ok');
   return result;

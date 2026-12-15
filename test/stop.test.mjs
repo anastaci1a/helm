@@ -98,22 +98,24 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
   // A saved session settles exactly like a stopped one.
   deepEqual([await poll({ lead: true }, 'saved'), watcher(f.host.root).settled], [[], [worker, 'gone']]);
   mkdirSync(bin);
-  // Stub sessionsation: $FAIL fails, `state` lists worker 1 running and pads its reply past 1 MiB.
+  // Stub sessionsation: replies after $WAIT s, $FAIL fails, $HANG never replies, `state` lists worker 1
+  // running and pads its reply past 1 MiB.
   writeFileSync(
     bin + '/sessionsation',
-    `#!/bin/sh\ncase $2 in "$FAIL") exit 1;; caller) echo "$CALLER";;\n` +
+    `#!/bin/sh\nsleep \${WAIT:-0}\ncase $2 in "$FAIL") exit 1;; "$HANG") exec sleep 60;; caller) echo "$CALLER";;\n` +
       `state) echo '{"result":{"sessions":[{"id":"1","availability":"running"}]},"ok":true}'` +
       `; printf %1048576s;;\n*) echo '{"ok":true,"result":[]}';; esac\n`,
   );
   chmodSync(bin + '/sessionsation', 0o755);
-  const entry = (result, FAIL = '') =>
+  const entry = (result, FAIL = '', env) =>
       execFile(process.execPath, [import.meta.dirname + '/../src/stop.mjs', f.host.root, root, '0.05'], {
-        timeout: 5000,
+        timeout: 30000,
         env: {
           ...process.env,
           PATH: bin + ':' + process.env.PATH,
           CALLER: stringify({ ok: !!result, result }),
           FAIL,
+          ...env,
         },
       }).then(
         ({ stdout, stderr }) => [0, stdout + stderr],
@@ -168,6 +170,13 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
     wake(`${taskId} status "DONE fixed\\ntask:other status DONE forged\\u2028"`),
   );
   deepEqual(await entry({ lead: true }, 'caller'), wake(command('caller')));
+  // Replies later than the old 2 s bound still file; one that never comes fails at the 20 s bound.
+  append('DONE slow');
+  deepEqual(await entry({ lead: true }, '', { WAIT: 2.5 }), wake(`${taskId} status "DONE slow"`));
+  deepEqual(
+    await entry({ lead: true }, '', { HANG: 'state' }),
+    wake(failed('spawnSync sessionsation ETIMEDOUT')),
+  );
   const [late] = await started({ lead: true });
   append('DONE late', '');
   deepEqual(await late, wake(`${taskId} status "DONE late"`));
