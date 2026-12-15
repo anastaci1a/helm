@@ -73,7 +73,7 @@ async function admit(root, workspace, me, cut, seen) {
     { finishedAt: now } = seen.disk,
     task = 'task:' + id,
     book = () => json(root, 'book-' + hash(JSON.stringify(json(root, 'registration.json').owner)) + '.json');
-  if (!launched(root).includes(id)) appendFileSync(join(root, 'launched'), id + '\n');
+  if (!launched(root).includes(id) && left(1)) appendFileSync(join(root, 'launched'), id + '\n');
   const host = liveHost(root, workspace, () => me, seen.ids),
     [[, registration]] = host.owners,
     names = Object.keys(windows).filter(name => windows[name]);
@@ -88,7 +88,7 @@ async function admit(root, workspace, me, cut, seen) {
       judge: json(root, 'bootstrap-' + registration.cut).judge,
     }),
     revision = hash(manifest);
-  if (!existsSync(join(root, 'bootstrap-' + revision)))
+  if (!existsSync(join(root, 'bootstrap-' + revision)) && left(1))
     writeFileSync(join(root, 'bootstrap-' + revision), manifest);
   const decision = { owners: host.owners, roster: registration.roster, ...head, cut: revision };
   decision.revision = digest([revision, head]);

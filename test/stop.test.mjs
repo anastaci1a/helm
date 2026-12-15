@@ -113,6 +113,7 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
         env: {
           ...process.env,
           PATH: bin + ':' + process.env.PATH,
+          LEAD_DEADLINE: undefined,
           CALLER: stringify({ ok: !!result, result }),
           FAIL,
           ...env,

@@ -75,7 +75,7 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   chmodSync(bin + '/du', 0o755);
   chmodSync(bin + '/sessionsation', 0o755);
   const cut = (patch, sessions, current, run = execFileSync) => {
-    const env = { ...process.env, PATH: bin + ':' + process.env.PATH },
+    const env = { ...process.env, PATH: bin + ':' + process.env.PATH, LEAD_DEADLINE: undefined },
       input = stringify({
         id: 's1',
         issue: '0',
@@ -174,18 +174,20 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   taken[1] = stoppedSession('s6');
   deepEqual(cut({ id: 's8', name: 'last', slots: 3, retired: ['s6'] }, taken), [0, 'admit']);
   equal(receipts(), 's1:terminal s2:open s3:no-effect s4:no-effect s5:no-effect s6:terminal s7:open s8:open');
-  // LEAD_DEADLINE `ms` ahead cuts a stall in a ROOT fs call (`stall`), $WAIT or $DU_SLEEP: ROOT gains no row.
+  // LEAD_DEADLINE `ms` ahead cuts $WAIT, $DU_SLEEP or a stall in the first fs.`stall` of ROOT/launched.
   const late = (ms, env, stall) => (node, args, o) => {
-      const hook = `data:text/javascript,import fs from 'node:fs';import {syncBuiltinESMExports as s} from 'node:module';const f=fs.${stall};fs.${stall}=(p,...a)=>(String(p).includes('/dry-')||Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2500),f(p,...a));s()`;
+      const hook = `data:text/javascript,import fs from 'node:fs';import {syncBuiltinESMExports as s} from 'node:module';const f=fs.${stall};let n=0;fs.${stall}=(p,...a)=>(String(p).includes('/dry-')||!String(p).endsWith('/launched')||n++||Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2500),f(p,...a));s()`;
       Object.assign(o.env, env, ms && { LEAD_DEADLINE: Date.now() + ms });
       const { status, stdout } = spawnSync(node, ['--import', hook, ...args], { ...o, timeout: 9e3 }),
         { reason, error } = JSON.parse(stdout);
       return stringify({ reason: [status, reason, error] });
     },
-    live = () => [bytes(), readFileSync(root + '/launched', 'utf8')],
+    live = () => [bytes(), readFileSync(root + '/launched', 'utf8'), readdirSync(root)],
     held = live(),
-    s9 = (run, dry) => cut({ id: 's9', name: 'late', dry }, taken, true, run);
-  deepEqual(s9(late(2000, {}, 'readdirSync')), [0, [2, 'unknown-host', 'caller deadline passed']]);
+    s9 = (run, patch) => cut({ id: 's9', name: 'late', ...patch }, taken, true, run),
+    stalled = late(2000, {}, 'readFileSync');
+  // The copy admits, then the live launched read stalls past the deadline: the live admit writes nothing.
+  deepEqual(s9(stalled), [0, [2, 'unknown-host', 'caller deadline passed']]);
   deepEqual(s9(late(1000, { WAIT: 30 })), [0, [2, 'unknown-host', 'spawnSync sessionsation ETIMEDOUT']]);
   deepEqual(s9(late(1000, { DU_SLEEP: 30 })), [0, [2, 'unknown-host', 'spawnSync du ETIMEDOUT']]);
   // The review's orphan: its caller is killed at 500 ms, it outlives that kill and writes nothing after.
@@ -193,8 +195,10 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   deepEqual(s9(orphan), [0, ['SIGKILL', true]]);
   deepEqual(live(), held);
   deepEqual(s9(late(2000, {}, 'appendFileSync')), [0, [2, 'unknown-host', 'caller deadline passed']]);
-  deepEqual(live(), [held[0], held[1] + 's9\n']);
+  // With s9 launched, that stall passes the deadline before the live admit writes its new bootstrap.
+  deepEqual(s9(stalled, { slots: 9 }), [0, [2, 'unknown-host', 'caller deadline passed']]);
+  deepEqual(live(), [held[0], held[1] + 's9\n', held[2]]);
   // Without LEAD_DEADLINE, or with an ample one, a reply past the old 2 s bound admits.
-  deepEqual(s9(late(0, { WAIT: 2.5 }), true), [0, [0, 'admit', null]]);
+  deepEqual(s9(late(0, { WAIT: 2.5 }), { dry: true }), [0, [0, 'admit', null]]);
   deepEqual(s9(late(6e4, { WAIT: 2.5 })), [0, [0, 'admit', null]]);
 });
