@@ -17,11 +17,16 @@ import {
 import { join } from 'node:path';
 import { digest, hash, inode, requireThat } from './core.mjs';
 import { helm } from './helm.mjs';
-/** Returns one read-only `sessionsation api` result, read whole, within 20 s: its host stalls reach 12 s. */
+/** Returns what is left of `ms` before the caller's LEAD_DEADLINE (epoch ms), if set; none once it passes. */
+const left = ms => {
+  const time = Math.min(ms, (process.env.LEAD_DEADLINE ?? Infinity) - Date.now());
+  requireThat(time > 0, 'caller deadline passed');
+  return time;
+};
+/** Returns one read-only `sessionsation api` result, read whole, within left(20 s): stalls reach 12 s. */
 export const api = (...args) => {
-  const { ok, result } = JSON.parse(
-    execFileSync('sessionsation', ['api', ...args], { encoding: 'utf8', timeout: 2e4, maxBuffer: Infinity }),
-  );
+  const options = { encoding: 'utf8', timeout: left(2e4), maxBuffer: Infinity },
+    { ok, result } = JSON.parse(execFileSync('sessionsation', ['api', ...args], options));
   requireThat(ok, 'sessionsation api ' + args[0] + ' not ok');
   return result;
 };
@@ -125,6 +130,7 @@ async function admit(root, workspace, me, cut, seen) {
       dispositions: new Map(ended.map(grant => [grant.id, { binding: grant.binding, ...proof(grant) }])),
     };
   Object.assign(host, {
+    deadline: () => performance.now() + left(Infinity),
     reservations: { root, identity: host.identity, lock: host.lock, current: () => decision },
     observe: () => input,
     disk: {
@@ -157,7 +163,7 @@ if (process.argv[1] === import.meta.filename) {
     const startedAt = Date.now() / 1000,
       du = execFileSync('du', ['-sB1', '-H', ...cut.exclude.map(path => '--exclude=' + path), workspace], {
         encoding: 'utf8',
-        timeout: 45000,
+        timeout: left(45000),
       });
     const seen = {
       ids: [...cut.input.state.result.sessions, ...api('archives')].map(session => session.id),

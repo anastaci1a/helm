@@ -170,11 +170,14 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
     wake(`${taskId} status "DONE fixed\\ntask:other status DONE forged\\u2028"`),
   );
   deepEqual(await entry({ lead: true }, 'caller'), wake(command('caller')));
-  // Replies later than the old 2 s bound still file; one that never comes fails at the 20 s bound.
+  // Replies past the old 2 s bound still file; one that never comes fails at its cut, LEAD_DEADLINE 1 s on.
   append('DONE slow');
   deepEqual(await entry({ lead: true }, '', { WAIT: 2.5 }), wake(`${taskId} status "DONE slow"`));
   deepEqual(
-    await entry({ lead: true }, '', { HANG: 'state' }),
+    await entry({ lead: true }, '', {
+      HANG: 'state',
+      LEAD_DEADLINE: Math.round(performance.timeOrigin + process.uptime() * 1e3 + 1e3),
+    }),
     wake(failed('spawnSync sessionsation ETIMEDOUT')),
   );
   const [late] = await started({ lead: true });
