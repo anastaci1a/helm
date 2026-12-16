@@ -90,7 +90,7 @@ export const approved = (task, decision) =>
   text(decision.approver) &&
   decision.state === 'approved' &&
   same(decision.declaration, task.declaration);
-export const halted = availability => ['stopped', 'saved'].includes(availability);
+export const halted = availability => ['stopped', 'saved', 'archived'].includes(availability);
 // A task whose every grant ended with no effect never ran: it holds neither its report folder nor defects.
 export const voided = ({ shadow }) =>
   shadow?.grants?.length > 0 && shadow.grants.every(grant => grant.receipt?.kind === 'no-effect');

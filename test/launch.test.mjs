@@ -209,6 +209,7 @@ const traces = {
     [visitor, reserved, request('x')],
     [visitor, 'admit', req],
     [observe(100, [{ ...stopped[0], id: 'x', availability: 'saved' }]), 'admit', request('x')],
+    [observe(100, [{ ...running('y', 90), visitor: true, availability: 'archived' }]), 'admit', request('y')],
   ],
   'invalid account and usage below the pace baseline are unknown policy': [
     [firstObservation, unknownPolicy, request('a', 0)],
@@ -307,6 +308,8 @@ const traces = {
     [poll([running('a', 109)], a1, sr), 'observed'],
     [poll(stopped, sr, a1, ['a', 'run_ended', 125]), observed(15)],
     [poll([{ ...stopped[0], availability: 'saved' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
+    [poll([{ ...stopped[0], availability: 'archived' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
+    [poll([running('a', 109)], sr, a1, ['a', 'run_ended', 125]), noClock],
     [poll(runA, a1, sr, sr), noClock],
     [poll([running('a')], sr), noClock],
     [poll([], a1), noClock],
@@ -748,7 +751,7 @@ Object.assign(cases, {
     equal(await act(retry, 'retire', replay), sealed);
   },
 });
-// A halted (stopped or saved) session without a grant holds no slot; any other one holds the clock.
+// A halted (stopped, saved or archived) session without a grant holds no slot; any other one holds the clock.
 for (const [availability, expected] of [
   ['running', noClock],
   ['launching', noClock],
@@ -757,6 +760,7 @@ for (const [availability, expected] of [
   [undefined, noClock],
   ['stopped', admitted],
   ['saved', admitted],
+  ['archived', admitted],
 ])
   traces['orphan SID ' + availability] = [
     [observe(100, [{ ...running('x', 90), availability }], [], { slots: 1 }), expected, req],

@@ -95,8 +95,9 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
     ],
     [[], [worker]],
   );
-  // A saved session settles exactly like a stopped one.
+  // A saved or archived session settles exactly like a stopped one.
   deepEqual([await poll({ lead: true }, 'saved'), watcher(f.host.root).settled], [[], [worker, 'gone']]);
+  deepEqual([await poll({ lead: true }, 'archived'), watcher(f.host.root).settled], [[], [worker, 'gone']]);
   mkdirSync(bin);
   // Stub sessionsation: replies after $WAIT s, $FAIL fails, $HANG never replies, `state` lists worker 1
   // running and pads its reply past 1 MiB.
