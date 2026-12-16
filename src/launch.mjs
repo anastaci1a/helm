@@ -183,7 +183,7 @@ function clock(bindings, task, previous, { state, events, now }) {
             session.account_id === latest.get(id).account &&
             ((Number.isFinite(open.hook) && session.active_since === open.hook) ||
               ordered(open.window?.[0], session.active_since, open.window?.[1]))
-        : !session || halted(session.availability);
+        : !session || halted(session.availability) || session.availability === 'unknown';
     })
   )
     return;
@@ -379,6 +379,7 @@ function check(
     if (grant?.row !== task || !grant.binding) continue;
     if (
       !openRun(list) &&
+      halted(roster.get(id)?.availability ?? 'stopped') &&
       receipt?.binding === grant.binding &&
       recoverable(receipt) &&
       (receipt.kind === 'terminal' ||

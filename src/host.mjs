@@ -3,7 +3,7 @@
 // HELM/src/host.mjs ROOT WORKSPACE < CUT` declares, approves and checks one launch as LEAD, first on a
 // private copy of ROOT; only a copy that admits is repeated on ROOT, and a dry cut stops at the copy. It
 // prints the result as one JSON line; exit 0 admits, 1 refuses, 2 holds.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   copyFileSync,
@@ -161,10 +161,15 @@ if (process.argv[1] === import.meta.filename) {
     const me = api('caller');
     requireThat(lead(me), 'caller is not an unsandboxed LEAD');
     const startedAt = Date.now() / 1000,
-      du = execFileSync('du', ['-sB1', '-H', ...cut.exclude.map(path => '--exclude=' + path), workspace], {
+      du = spawnSync('du', ['-sB1', '-H', ...cut.exclude.map(path => '--exclude=' + path), workspace], {
         encoding: 'utf8',
         timeout: left(45000),
       });
+    // Count what exists: only vanished paths may fail.
+    requireThat(
+      /^(.+: No such file or directory\n)*\d+\t/.test(du.stderr + du.stdout),
+      du.error?.message ?? du.stderr,
+    );
     const seen = {
       ids: [...cut.input.state.result.sessions, ...api('archives')].map(session => session.id),
       disk: {
@@ -172,7 +177,7 @@ if (process.argv[1] === import.meta.filename) {
         source: 'allocated',
         boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
         complete: true,
-        bytes: +du.split('\t')[0],
+        bytes: +du.stdout.split('\t')[0],
         startedAt,
         finishedAt: Date.now() / 1000,
       },

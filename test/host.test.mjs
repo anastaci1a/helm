@@ -70,7 +70,7 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   mkdirSync(bin + '/ws');
   writeFileSync(
     bin + '/du',
-    "#!/bin/sh\n${KILL+kill -9 $KILL}\nsleep ${DU_SLEEP:-0}\nprintf '1024\\tws\\n'\n",
+    '#!/bin/sh\n${KILL+kill -9 $KILL}\nsleep ${DU_SLEEP:-0}\nprintf "${DU_OUT-1024\\tws\\n}"\nprintf "$DU_ERR" >&2\ntest -z "$DU_ERR"\n',
   );
   writeFileSync(
     bin + '/sessionsation',
@@ -118,7 +118,12 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
       return [status, JSON.parse(stdout).reason];
     }
   };
-  const bytes = () => readFileSync(f.path, 'utf8');
+  const bytes = () => readFileSync(f.path, 'utf8'),
+    receipts = () =>
+      JSON.parse(bytes())
+        .rows.flatMap(row => row.shadow?.grants ?? [])
+        .map(grant => grant.id + ':' + (grant.receipt?.kind ?? 'open'))
+        .join(' ');
   const before = bytes();
   deepEqual(cut({ dry: true }), [0, 'admit']);
   deepEqual(cut({ rate: 360 }), [1, 'pacing']);
@@ -136,11 +141,23 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   );
   deepEqual(cut({ id: 's2', name: 'other', slots: 1 }), [1, 'reservation']);
   // A retired session still running keeps its grant: the check holds instead of ending it.
-  const retire = availability =>
-    cut({ id: 's2', name: 'other', slots: 1, retired: ['s1'] }, [
+  const retire = (availability, patch) =>
+    cut({ id: 's2', name: 'other', slots: 1, retired: ['s1'], ...patch }, [
       { id: 's1', account_id: account, availability },
     ]);
   deepEqual(retire('running'), [2, 'unknown-clock']);
+  // Mid-exit (unknown, p-1216-144957-18942) it keeps its slot and holds no other launch.
+  deepEqual(retire('unknown'), [1, 'reservation']);
+  deepEqual(retire('unknown', { slots: 2, dry: true }), [0, 'admit']);
+  // Retired mid-exit, its grant stays open: running again, it holds the clock. ROOT is then restored.
+  const saved = bytes();
+  deepEqual(retire('unknown', { slots: 2 }), [0, 'admit']);
+  equal(receipts(), 's1:open s2:open');
+  deepEqual(
+    cut({ id: 's3', name: 'third', dry: true }, [{ id: 's1', account_id: account, availability: 'running' }]),
+    [2, 'unknown-clock'],
+  );
+  writeFileSync(f.path, saved);
   deepEqual(retire('stopped'), [0, 'admit']);
   // Orphans: the host admits after its caller was killed, the gate refuses the printed admit, or assign fails
   // before its register row. No session takes the grant: it keeps its slot and folder while its launch could
@@ -156,12 +173,7 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
           { reason, error } = JSON.parse(stdout);
         return stringify({ reason: [status ?? signal, reason, error] });
       },
-    hook = { session_id: 's6', provider: 'claude', source: 'hook' },
-    receipts = () =>
-      JSON.parse(bytes())
-        .rows.flatMap(row => row.shadow?.grants ?? [])
-        .map(grant => grant.id + ':' + (grant.receipt?.kind ?? 'open'))
-        .join(' ');
+    hook = { session_id: 's6', provider: 'claude', source: 'hook' };
   deepEqual(cut({ id: 's3', name: 'killed' }, [], true, late(0, {}, '-e', caller)), [
     0,
     ['SIGKILL', 'admit', null],
@@ -190,6 +202,14 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
   deepEqual(s9(stalled), [0, [2, 'unknown-host', 'caller deadline passed']]);
   deepEqual(s9(late(1000, { WAIT: 30 })), [0, [2, 'unknown-host', 'spawnSync sessionsation ETIMEDOUT']]);
   deepEqual(s9(late(1000, { DU_SLEEP: 30 })), [0, [2, 'unknown-host', 'spawnSync du ETIMEDOUT']]);
+  // Vanished paths are not counted (p-1216-142047-7264); any other error or no total refuses.
+  const gone = "du: cannot access 'x': No such file or directory\\n",
+    denied = gone + 'du: y: Permission denied\\n',
+    walk = env => s9(late(0, env), { dry: true }),
+    refused = stderr => [0, [2, 'unknown-host', stderr.replaceAll('\\n', '\n')]];
+  deepEqual(walk({ DU_ERR: gone + gone }), [0, [0, 'admit', null]]);
+  deepEqual(walk({ DU_ERR: denied }), refused(denied));
+  deepEqual(walk({ DU_ERR: gone, DU_OUT: '' }), refused(gone));
   // The review's orphan: $du kills its caller, it outlives that kill and writes nothing after.
   deepEqual(s9(late(2000, { STALL: 'readFileSync' }, '-e', caller)), [
     0,

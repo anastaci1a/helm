@@ -309,10 +309,18 @@ const traces = {
     [poll(stopped, sr, a1, ['a', 'run_ended', 125]), observed(15)],
     [poll([{ ...stopped[0], availability: 'saved' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
     [poll([{ ...stopped[0], availability: 'archived' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
+    [poll([{ ...stopped[0], availability: 'unknown' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
+    [poll([{ ...stopped[0], availability: 'launching' }], sr, a1, ['a', 'run_ended', 125]), noClock],
     [poll([running('a', 109)], sr, a1, ['a', 'run_ended', 125]), noClock],
+    [poll([{ ...running('a', 109), availability: 'unknown' }], sr, a1), noClock],
     [poll(runA, a1, sr, sr), noClock],
     [poll([running('a')], sr), noClock],
     [poll([], a1), noClock],
+  ],
+  'p-1216-144957-18942 a granted session mid-exit keeps its slot': [
+    reserve,
+    [observe(130, [{ ...stopped[0], availability: 'unknown' }], closed, { slots: 1 }), reserved, nextRequest],
+    [observe(130, [{ ...stopped[0], availability: 'unknown' }], closed), 'admit', nextRequest],
   ],
   'clock rejects incomplete input': refusesClock(
     observe(130, {}),
@@ -757,6 +765,7 @@ for (const [availability, expected] of [
   ['launching', noClock],
   ['stale', noClock],
   ['unavailable', noClock],
+  ['unknown', noClock],
   [undefined, noClock],
   ['stopped', admitted],
   ['saved', admitted],
@@ -1779,9 +1788,27 @@ checkTest('spare capacity replay and first settlement', async () => {
     undefined,
     'a grant that ran has effect',
   );
+  equal(
+    (await f.check(dispositionAt(snapshot([{ ...stopped[0], availability: 'unknown' }]), grant, terminal)))
+      .grants[0].receipt,
+    undefined,
+    'a grant mid-exit stays open',
+  );
   const settled = { ...grant, spent: 35, receipt: { binding: grant.binding, ...terminal } };
   deepEqual(await ask(dispositionAt(input, grant, terminal)), { reason: replayed, grants: [settled] });
   deepEqual(f.row.shadow.grants, [settled]);
+  await unchanged(
+    f,
+    async () =>
+      (
+        await f.check(
+          observe(150, [running('a', 145)], [...journal, start(145, 'a', 'resume')], slots),
+          nextRequest,
+        )
+      ).reason,
+    noClock,
+    'a settled session running again',
+  );
   for (const through_seq of [1, 4])
     equal(
       (
