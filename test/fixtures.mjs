@@ -204,6 +204,14 @@ export const diskSample = {
 };
 export const { execFileSync } = childProcess,
   execFile = promisify(childProcess.execFile);
+// A child's environment: stub PATH and HOME, its variables, and a clock frozen at $NOW without timers that
+// the first fs.$STALL of a live ROOT/launched moves 2.5 s on.
+export const hermetic = (bin, env) => ({
+  PATH: bin + ':/usr/bin',
+  HOME: bin,
+  NODE_OPTIONS: `--import "data:text/javascript,import fs from 'node:fs';import {syncBuiltinESMExports as s} from 'node:module';const{NOW,STALL:k}=process.env,f=fs[k];let t=+NOW||0,n=0;Date.now=performance.now=()=>t;globalThis.setTimeout=()=>{};fs[k]=(p,...a)=>(!/^(?!.*[/]dry-).*[/]launched$/.test(p)||n++||(t+=2500),f(p,...a));s()"`,
+  ...env,
+});
 export const shell = (bin, args) =>
   execFileSync(bin, args, { cwd: workspace(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 export const git = (...args) =>

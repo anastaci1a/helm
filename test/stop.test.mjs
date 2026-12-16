@@ -2,14 +2,23 @@
 // only with new rows or once per distinct failure text, prints texts as one escaped line each; it never
 // blocks or reads a book itself.
 import { deepEqual, equal, rejects } from 'node:assert/strict';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { setTimeout as sleep } from 'node:timers/promises';
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  watch,
+  writeFileSync,
+} from 'node:fs';
 import { claim, round, watcher } from '../src/stop.mjs';
 import {
   checkTest,
   denied,
   execFile,
   fixture,
+  hermetic,
   lead,
   put,
   roster,
@@ -104,21 +113,14 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
   writeFileSync(
     bin + '/sessionsation',
     `#!/bin/sh\nsleep \${WAIT:-0}\ncase $2 in "$FAIL") exit 1;; "$HANG") exec sleep 60;; caller) echo "$CALLER";;\n` +
-      `state) echo '{"result":{"sessions":[{"id":"1","availability":"running"}]},"ok":true}'` +
+      `state) echo >> "$HOME/state"; echo '{"result":{"sessions":[{"id":"1","availability":"running"}]},"ok":true}'` +
       `; printf %1048576s;;\n*) echo '{"ok":true,"result":[]}';; esac\n`,
   );
   chmodSync(bin + '/sessionsation', 0o755);
   const entry = (result, FAIL = '', env) =>
       execFile(process.execPath, [import.meta.dirname + '/../src/stop.mjs', f.host.root, root, '0.05'], {
         timeout: 30000,
-        env: {
-          ...process.env,
-          PATH: bin + ':' + process.env.PATH,
-          LEAD_DEADLINE: undefined,
-          CALLER: stringify({ ok: !!result, result }),
-          FAIL,
-          ...env,
-        },
+        env: hermetic(bin, { CALLER: stringify({ ok: !!result, result }), FAIL, ...env }),
       }).then(
         ({ stdout, stderr }) => [0, stdout + stderr],
         ({ code, stderr }) => [code, stderr],
@@ -141,13 +143,15 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
     await entry({ lead: true }),
     wake(`${taskId} status "READY FOR REVIEW x"`, `${taskId} unreadable filing`),
   );
-  const started = async (result, fail) => {
-    const token = watcher(f.host.root).token,
-      run = entry(result, fail);
-    while (watcher(f.host.root).token === token) await sleep(10);
-    await sleep(300);
-    return [run];
-  };
+  // Resolves after one quiet poll, at the second `state`, or the watcher's exit.
+  const started = (result, fail) =>
+    new Promise(resolve => {
+      writeFileSync(bin + '/state', '');
+      const run = entry(result, fail),
+        done = () => resolve([run], watching.close()),
+        watching = watch(bin, () => statSync(bin + '/state').size > 1 && done());
+      run.then(done);
+    });
   const command = verb => failed('Command failed: sessionsation api ' + verb);
   deepEqual(await entry({ lead: true }, 'archives'), wake(command('archives')));
   deepEqual(await entry({ lead: true }, 'caller'), wake(command('caller')));
@@ -178,7 +182,7 @@ checkTest('Stop files as an attested LEAD, once more after a stop, and wakes on 
   deepEqual(
     await entry({ lead: true }, '', {
       HANG: 'state',
-      LEAD_DEADLINE: Math.round(performance.timeOrigin + process.uptime() * 1e3 + 1e3),
+      LEAD_DEADLINE: 1e3,
     }),
     wake(failed('spawnSync sessionsation ETIMEDOUT')),
   );
