@@ -314,7 +314,6 @@ const traces = {
     [poll([running('a', 109)], sr, a1, ['a', 'run_ended', 125]), noClock],
     [poll([{ ...running('a', 109), availability: 'unknown' }], sr, a1), noClock],
     [poll(runA, a1, sr, sr), noClock],
-    [poll([running('a')], sr), noClock],
     [poll([], a1), noClock],
   ],
   'p-1216-144957-18942 a granted session mid-exit keeps its slot': [
@@ -380,6 +379,10 @@ const traces = {
     [poll([running('a', 0)], start(0)), observed(130)],
     [poll(runA, a1, sr), observed(20)],
     ...[105, 115].map(at => [poll([running('a', at)], start(at), sr), observed(21)]),
+    ...[108, 110].map(a => [
+      poll([running('a', a)], sr.with(3, { start: 109, start_latest: 109 })),
+      'observed',
+    ]),
     [poll([running('a', 5)], start(0), start(5)), noClock],
     [poll(stopped, ...closed, ['a', 'run_ended', 125]), observed(10)],
     [poll(stopped, sr, ['a', 'run_ended', 120], stop(121)), observed(11)],
@@ -1596,10 +1599,10 @@ checkTest('roster, run and event order agree', async () => {
   for (const [journal, patch, expected] of [
     [history, {}, 15],
     [history, { account_id: alternate }, null],
-    [history, { active_since: 111 }, null],
+    [history, { active_since: 111 }, 15],
     [[['a', 'turn_started', 115], a1], {}, null],
     [closed, {}, 10],
-    [closed, { availability: 'running', active_since: 110 }, null],
+    [closed, { availability: 'running' }, null],
     [closed, { availability: 'running', account_id: alternate }, null],
   ]) {
     const input = edit(world(journal, 125), i => Object.assign(i.state.result.sessions[0], patch));

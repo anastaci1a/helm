@@ -179,10 +179,7 @@ function clock(bindings, task, previous, { state, events, now }) {
       const open = openRun(list),
         session = roster.get(id);
       return open
-        ? session?.availability === 'running' &&
-            session.account_id === latest.get(id).account &&
-            ((Number.isFinite(open.hook) && session.active_since === open.hook) ||
-              ordered(open.window?.[0], session.active_since, open.window?.[1]))
+        ? session?.availability === 'running' && session.account_id === latest.get(id).account
         : !session || halted(session.availability) || session.availability === 'unknown';
     })
   )
