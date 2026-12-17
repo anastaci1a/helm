@@ -52,7 +52,7 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
     },
     journal = [],
     observed = (sessions = [], current = true) => ({
-      state: { result: { snapshot: { observed_at: now - 10, fresh: true, current }, sessions } },
+      state: { result: { snapshot: { observed_at: now - 10, current }, sessions } },
       events: {
         result: {
           cut: { epoch: 'one', oldest: { seq: 1 }, open_gaps: [], dropped: null },

@@ -291,7 +291,7 @@ const traces = {
   'each fail-closed clock guard holds the clock': [
     reserve,
     ...refusesClock(
-      activeAt(130, { snapshot: { fresh: false } }),
+      activeAt(130, { snapshot: { current: false } }),
       activeAt(130, { page: { events: null } }),
       activeAt(130, { page: { cursor: 2 } }),
       poll(null, a1),
@@ -302,6 +302,7 @@ const traces = {
       poll([running('a', 125)], ...closed, start(125, 'a', 'other')),
       poll(stopped, stop(120)),
     ),
+    [activeAt(130, { snapshot: { fresh: false } }), 'observed'],
   ],
   'N1, LIVE-RS: SR-1 runs price starts in any order': [
     reserve,
@@ -325,11 +326,9 @@ const traces = {
     observe(130, {}),
     emptyAt({ page: { events: {} } }, 130),
     edit(emptyAt(), i => delete i.state.result.sessions),
-    ...['fresh', 'current'].map(key => edit(emptyAt(), i => delete i.state.result.snapshot[key])),
+    edit(emptyAt(), i => delete i.state.result.snapshot),
     ...['events', 'cursor'].map(key => edit(emptyAt(), i => delete i.events.result[key])),
-    ...[{ fresh: 'true' }, { current: 'true' }, { observed_at: '130' }].map(snapshot =>
-      emptyAt({ snapshot }, 130),
-    ),
+    ...[{ current: 'true' }, { observed_at: '130' }].map(snapshot => emptyAt({ snapshot }, 130)),
   ),
   'retained page boundaries': [
     ...refusesClock(

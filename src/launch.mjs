@@ -130,8 +130,7 @@ function clock(bindings, task, previous, { state, events, now }) {
     first = +cut?.oldest?.seq || 1;
   if (
     !text(epoch) ||
-    snapshot?.fresh !== true ||
-    snapshot.current !== true ||
+    snapshot?.current !== true ||
     !ordered(observed, now) ||
     now < previous.at ||
     !valid({ gap: false, more: false }, events?.result) ||

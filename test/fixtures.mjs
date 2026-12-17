@@ -136,7 +136,7 @@ export const observe = (
         accounts: accountIds.map(account_id => ({ account_id, meter: { windows: { [name]: window } } })),
       },
     },
-    state: { result: { snapshot: { observed_at: now, fresh: true, current: true, ...snapshot }, sessions } },
+    state: { result: { snapshot: { observed_at: now, current: true, ...snapshot }, sessions } },
     events: {
       result: {
         cursor: events.length + first - 1,
