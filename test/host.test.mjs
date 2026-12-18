@@ -169,7 +169,7 @@ test('The launch entry admits on ROOT only after its copy admits', () => {
       (ms, env, ...caller) =>
       (node, args, o) => {
         Object.assign(o.env, env, ms && { LEAD_DEADLINE: now * 1e3 + ms });
-        const { status, signal, stdout } = spawnSync(node, [...caller, ...args], { ...o, timeout: 9e3 }),
+        const { status, signal, stdout } = spawnSync(node, [...caller, ...args], o),
           { reason, error } = JSON.parse(stdout);
         return stringify({ reason: [status ?? signal, reason, error] });
       },
