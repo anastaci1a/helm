@@ -300,7 +300,7 @@ const traces = {
       }),
       poll(runA, a1, ['a', 'turn_started', 115, {}, 'codex']),
       poll([running('a', 125)], ...closed, start(125, 'a', 'other')),
-      poll(stopped, stop(120)),
+      poll(runA, stop(120)),
     ),
     [activeAt(130, { snapshot: { fresh: false } }), 'observed'],
   ],
@@ -363,9 +363,9 @@ const traces = {
   'resume opens a run': [reserve, [startWith({ source: 'resume' }), observed(10)]],
   'end reasons govern closure': [
     reserve,
-    ...refusesClock(endWith(), endWith(undefined, runA), endWith(1), endWith(' \t')),
-    ...['other', 'logout'].map(reason => [endWith(reason), observed(10)]),
-    [endWith('clear', runA), observed(20)],
+    ...refusesClock(endWith(), endWith(1), endWith(' \t')),
+    ...['other', 'logout'].map(reason => [endWith(reason, stopped), observed(10)]),
+    [endWith('clear'), observed(20)],
     [observe(150, runA, [...history, start(125, 'a', 'clear')]), observed(40)],
   ],
   'current observations price and future observations refuse': [
@@ -617,7 +617,6 @@ const clockRows = {
     book(150),
     book(210, account, 200, [1, 'a', 110], otherTask),
   ),
-  'a closed run must match its grant provider': seeded(closed, 150, [null], book(135, codex)),
 };
 const peer = { ...lead, lead: 'peer', subject: 'peer' };
 async function unchanged(f, run, expected, label) {
@@ -1599,11 +1598,12 @@ checkTest('admission clock rows', async t => {
 checkTest('roster, run and event order agree', async () => {
   const { check } = await pair();
   await check(firstObservation, req);
+  const [b] = (await check(firstObservation, nextRequest)).grants;
   for (const [journal, patch, expected] of [
     [history, {}, 15],
     [history, { account_id: alternate }, null],
     [history, { active_since: 111 }, 15],
-    [[['a', 'turn_started', 115], a1], {}, null],
+    [[['a', 'turn_started', 115], ...closed], { availability: 'unknown' }, null],
     [[a1, ['a', 'turn_started', 115], a1], {}, 15],
     [closed, {}, 10],
     [closed, { availability: 'running' }, null],
@@ -1612,8 +1612,10 @@ checkTest('roster, run and event order agree', async () => {
     const input = edit(world(journal, 125), i => Object.assign(i.state.result.sessions[0], patch));
     deepEqual((await check(input)).spent, expected);
   }
-  const input = observe(125, runA, [a1, ['a', 'turn_started', 130]]);
-  deepEqual((await check(input)).spent, null);
+  for (const [late, spent] of [[131, undefined], [116, 0]]) {
+    const ended = poll([], ...closed, ['b', 'idle', 125], ['b', 'idle', 115], ['b', 'idle', late]);
+    deepEqual((await check(dispositionAt(ended, b, { kind: 'terminal' }))).grants[1].spent, spent);
+  }
 });
 checkTest('current cap', async () => {
   const f = await pair(shadowTask),

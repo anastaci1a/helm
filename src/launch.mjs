@@ -60,21 +60,16 @@ function meter({ usage, now }, account, name) {
   )
     return window;
 }
-const openRun = list => (list.at(-1)?.end === undefined ? list.at(-1) : undefined);
+const openRun = list => (list?.at(-1)?.end === undefined ? list?.at(-1) : undefined);
 const mark = (history, n, event = history[n - history[0]?.seq]) =>
   event && [event.seq, event.session_id, event.at];
 const recoverable = value => plain(value) && same(value, JSON.parse(JSON.stringify(value)));
-function incarnations(history, latest, observed) {
-  const runs = new Map([...latest.keys()].map(id => [id, []])),
-    last = new Map(),
-    seen = new Set();
-  for (const { session_id: id, provider, kind, at, seq, detail, source } of history) {
-    const list = runs.get(id),
-      open = list && openRun(list),
+function incarnations({ id, account }, history, list = [], seen = new Set(), last) {
+  for (const { session_id, provider, kind, at, seq, detail, source } of history) {
+    const open = openRun(list),
       window = [detail?.start, detail?.start_latest];
-    if (!list) continue;
-    if (typeof provider !== 'string' || !String(latest.get(id).account).startsWith(provider + ':')) return;
-    if (!ordered(at, observed)) return;
+    if (session_id !== id) continue;
+    if (typeof provider !== 'string' || !String(account).startsWith(provider + ':')) return;
     if (source === 'supervisor') {
       if (kind === 'run_started') {
         if (open?.window || !ordered(...window)) return;
@@ -83,9 +78,9 @@ function incarnations(history, latest, observed) {
       } else if (kind === 'run_ended' && open) open.end = at;
       continue;
     }
-    if (seen.size === seen.add(JSON.stringify([id, kind, at, detail])).size) continue;
-    if (at < (last.get(id) ?? at)) return;
-    last.set(id, at);
+    if (seen.size === seen.add(JSON.stringify([kind, at, detail])).size) continue;
+    if (at < last) return;
+    last = at;
     if (open)
       open.idle = ['session_started', 'session_ended', 'turn_started', 'compacted'].includes(kind)
         ? undefined
@@ -101,13 +96,13 @@ function incarnations(history, latest, observed) {
       if (open) open.end = at;
     }
   }
-  return runs;
+  return list;
 }
 function spend(grants, runs, t) {
   const total = new Map();
   for (const [id, list] of runs) {
     const owned = grants.filter(grant => grant.id === id);
-    for (const { hook, window, end, seq } of list) {
+    for (const { hook, window, end, seq } of list ?? []) {
       let from = window && !ordered(window[0], hook, window[1]) ? window[0] : hook;
       for (let k = owned.findLastIndex(grant => grant.cut.cursor < seq); k < owned.length; k++) {
         const to = Math.min(Math.max(owned[k + 1]?.at ?? Infinity, from), end ?? t, t);
@@ -167,9 +162,9 @@ function clock(bindings, task, previous, { state, events, now }) {
     if (!text(session?.id) || roster.has(session.id)) return;
     roster.set(session.id, session);
   }
-  const runs = incarnations(history, latest, observed);
+  const runs = new Map([...latest].map(([id, grant]) => [id, incarnations(grant, history)]));
   if (
-    !runs ||
+    history.some(event => latest.has(event.session_id) && !ordered(event.at, observed)) ||
     !grants.every(
       ({ cut }) =>
         cut?.epoch === epoch &&
@@ -181,7 +176,7 @@ function clock(bindings, task, previous, { state, events, now }) {
         session = roster.get(id);
       return open
         ? session?.availability === 'running' && session.account_id === latest.get(id).account
-        : !session || halted(session.availability) || session.availability === 'unknown';
+        : !session || halted(session.availability) || (list && session.availability === 'unknown');
     })
   )
     return;
@@ -383,7 +378,7 @@ function check(
       (receipt.kind === 'terminal' ||
         (receipt.kind === 'no-effect' &&
           receipt.fenced === true &&
-          !list.some(run => run.seq > grant.cut.cursor)))
+          list?.every(run => run.seq <= grant.cut.cursor)))
     ) {
       Object.assign(grant, { receipt, spent: amounts.get(grant) ?? 0 });
       latest.delete(id);

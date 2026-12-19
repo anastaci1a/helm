@@ -190,7 +190,7 @@ export const unknownClock = { reason: noClock, spent: null };
 export const observed = spent => ({ reason: 'observed', spent });
 export const refusesClock = (...inputs) => inputs.map(input => [input, unknownClock]);
 export const startWith = detail => poll([running('a', 120)], ['a', 'session_started', 120, detail]);
-export const endWith = (reason, roster = stopped) => poll(roster, a1, stop(120, req.id, { reason }));
+export const endWith = (reason, roster = runA) => poll(roster, a1, stop(120, req.id, { reason }));
 export const delayed = at => ({ ...world([...closed, start(135)], at), now: 160 });
 export const diskCap = 50 * 2 ** 30;
 export const diskSample = {
