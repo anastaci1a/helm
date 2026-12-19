@@ -308,9 +308,10 @@ const traces = {
     reserve,
     [poll([running('a', 109)], a1, sr), 'observed'],
     [poll(stopped, sr, a1, ['a', 'run_ended', 125]), observed(15)],
-    [poll([{ ...stopped[0], availability: 'saved' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
-    [poll([{ ...stopped[0], availability: 'archived' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
-    [poll([{ ...stopped[0], availability: 'unknown' }], sr, a1, ['a', 'run_ended', 125]), observed(15)],
+    ...['saved', 'archived', 'unknown'].map(availability => [
+      poll([{ ...stopped[0], availability }], sr, a1, ['a', 'run_ended', 125]),
+      observed(15),
+    ]),
     [poll([{ ...stopped[0], availability: 'launching' }], sr, a1, ['a', 'run_ended', 125]), noClock],
     [poll([running('a', 109)], sr, a1, ['a', 'run_ended', 125]), noClock],
     [poll([{ ...running('a', 109), availability: 'unknown' }], sr, a1), noClock],
@@ -319,8 +320,11 @@ const traces = {
   ],
   'p-1216-144957-18942 a granted session mid-exit keeps its slot': [
     reserve,
-    [observe(130, [{ ...stopped[0], availability: 'unknown' }], closed, { slots: 1 }), reserved, nextRequest],
-    [observe(130, [{ ...stopped[0], availability: 'unknown' }], closed), 'admit', nextRequest],
+    ...[[{ slots: 1 }, reserved], [{}, 'admit']].map(([o, r]) => [
+      observe(130, [{ ...stopped[0], availability: 'unknown' }], closed, o),
+      r,
+      nextRequest,
+    ]),
   ],
   'clock rejects incomplete input': refusesClock(
     observe(130, {}),
@@ -1600,6 +1604,7 @@ checkTest('roster, run and event order agree', async () => {
     [history, { account_id: alternate }, null],
     [history, { active_since: 111 }, 15],
     [[['a', 'turn_started', 115], a1], {}, null],
+    [[a1, ['a', 'turn_started', 115], a1], {}, 15],
     [closed, {}, 10],
     [closed, { availability: 'running' }, null],
     [closed, { availability: 'running', account_id: alternate }, null],

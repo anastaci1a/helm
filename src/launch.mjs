@@ -66,7 +66,8 @@ const mark = (history, n, event = history[n - history[0]?.seq]) =>
 const recoverable = value => plain(value) && same(value, JSON.parse(JSON.stringify(value)));
 function incarnations(history, latest, observed) {
   const runs = new Map([...latest.keys()].map(id => [id, []])),
-    last = new Map();
+    last = new Map(),
+    seen = new Set();
   for (const { session_id: id, provider, kind, at, seq, detail, source } of history) {
     const list = runs.get(id),
       open = list && openRun(list),
@@ -82,6 +83,7 @@ function incarnations(history, latest, observed) {
       } else if (kind === 'run_ended' && open) open.end = at;
       continue;
     }
+    if (seen.size === seen.add(JSON.stringify([id, kind, at, detail])).size) continue;
     if (at < (last.get(id) ?? at)) return;
     last.set(id, at);
     if (open)
