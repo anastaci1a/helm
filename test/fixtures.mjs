@@ -161,7 +161,7 @@ export const req = request(),
   nextRequest = request('b'),
   noClock = 'unknown-clock',
   sr = ['a', 'run_started', 109, { start: 109, start_latest: 111 }];
-export const uncovered = { session_id: 'a', to: 119 },
+export const uncovered = { account_id: null, session_id: null, covered_by: [] },
   edit = (input, change) => (change(input), input);
 export const activeAt = (now, options) => observe(now, runA, history, options);
 export const poll = (sessions, ...journal) => observe(130, sessions, journal);

@@ -262,12 +262,12 @@ const traces = {
   ],
   'idle starts the stall clock': [reserve, [idle(140, 0, {}, 'idle'), stall]],
   'one incident per stall': [reserve, [idle(139), quiet], ...[140, 141].map(now => [idle(now), stall])],
-  'GAP1, N2, N3: uncovered intervals and drops hold grants': [
+  'GAP1, N2, N3: open uncovered gaps and drops hold grants': [
     reserve,
-    [gapAt(uncovered), noClock],
-    [gapAt({ ...uncovered, covered_by: 'peer' }), 'observed'],
-    [gapAt({ ...uncovered, to: 100 }), 'observed'],
-    [cutAt({ open_gaps: [{ account_id: null }] }), noClock],
+    [gapAt({ ...uncovered, to: 119 }), 'observed'],
+    [cutAt({ open_gaps: [uncovered] }), noClock],
+    [cutAt({ open_gaps: [{ ...uncovered, session_id: 'a', covered_by: [{ seq: 2 }] }] }), 'observed'],
+    [cutAt({ open_gaps: [{}] }), noClock],
     [cutAt({ open_gaps: [{ account_id: alternate, session_id: 'a' }] }), 'observed'],
     ...refusesClock(cutAt({ open_gaps: undefined }), cutAt({ dropped: 1 })),
   ],

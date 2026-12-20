@@ -142,14 +142,13 @@ function clock(bindings, task, previous, { state, events, now }) {
   const gaps = cut?.open_gaps;
   if (
     !Array.isArray(gaps) ||
-    [...gaps, ...history.filter(event => event.kind === 'run_gap').map(event => event.detail)].some(
+    gaps.some(
       gap =>
-        gap?.covered_by == null &&
+        !gap?.covered_by?.length &&
         grants.some(
           grant =>
             (gap?.account_id ?? grant.account) === grant.account &&
-            (gap?.session_id ?? grant.id) === grant.id &&
-            !ordered(gap?.to, grant.at),
+            (gap?.session_id ?? grant.id) === grant.id,
         ),
     )
   )
