@@ -68,30 +68,35 @@ export function liveHost(root, workspace, caller, workers) {
 }
 /** One launch on `root`: append the id, end ended grants, write the task and its approval once, then check
  * with the cut's head and the observations taken before the deadline starts. */
-async function admit(root, workspace, me, cut, seen) {
-  const { id, account, scope, windows, head } = cut,
-    { finishedAt: now } = seen.disk,
+async function admit(root, { workspace, me, cut, ids, disk }) {
+  const { id, account, issue, name, scope, tier, size, slots, stallSeconds, windows, head } = cut,
+    now = Date.now() / 1000,
     task = 'task:' + id,
-    book = () => json(root, 'book-' + hash(JSON.stringify(json(root, 'registration.json').owner)) + '.json');
+    book = () => json(root, 'book-' + hash(owner) + '.json');
   if (!launched(root).includes(id) && left(1)) appendFileSync(join(root, 'launched'), id + '\n');
-  const host = liveHost(root, workspace, () => me, seen.ids),
-    [[, registration]] = host.owners,
+  const host = liveHost(root, workspace, () => me, ids),
+    [[owner, { roster, cut: registered }]] = host.owners,
     names = Object.keys(windows).filter(name => windows[name]);
   // The head's own bootstrap carries this cycle's pacing; the registered bootstrap keeps its judge.
   const manifest = JSON.stringify({
-      roster: registration.roster,
+      roster,
       policy: {
-        slots: cut.slots,
-        stallSeconds: cut.stallSeconds,
+        slots,
+        stallSeconds,
         accounts: { [account]: { windows: Object.fromEntries(names.map(name => [name, windows[name]])) } },
       },
-      judge: json(root, 'bootstrap-' + registration.cut).judge,
+      judge: json(root, 'bootstrap-' + registered).judge,
     }),
-    revision = hash(manifest);
-  if (!existsSync(join(root, 'bootstrap-' + revision)) && left(1))
-    writeFileSync(join(root, 'bootstrap-' + revision), manifest);
-  const decision = { owners: host.owners, roster: registration.roster, ...head, cut: revision };
-  decision.revision = digest([revision, head]);
+    revision = hash(manifest),
+    bootstrap = join(root, 'bootstrap-' + revision);
+  if (!existsSync(bootstrap) && left(1)) writeFileSync(bootstrap, manifest);
+  const decision = {
+    owners: host.owners,
+    roster,
+    ...head,
+    cut: revision,
+    revision: digest([revision, head]),
+  };
   const rows = book().rows,
     grants = rows.flatMap(row => (row.shadow?.grants ?? []).map(grant => ({ ...grant, task: row.id }))),
     // LEAD's retire ends a grant. One no listed or archived session took within the hour ends with no effect:
@@ -100,20 +105,20 @@ async function admit(root, workspace, me, cut, seen) {
       !receipt &&
       (cut.retired.includes(id)
         ? { kind: 'terminal' }
-        : now - at > 3600 && !seen.ids.includes(id) && { kind: 'no-effect', fenced: true }),
+        : now - at > 3600 && !ids.includes(id) && { kind: 'no-effect', fenced: true }),
     ended = grants.filter(proof),
     held = new Set(grants.map(grant => grant.id)),
     declaration = {
-      issue: cut.issue,
-      name: cut.name,
+      issue,
+      name,
       scope,
-      tier: cut.tier,
-      size: cut.size,
+      tier,
+      size,
       rateReview: { id: 'rate:' + account, rate: cut.rate },
       accounts: { [account]: names },
     };
   const request = { id, account, scope },
-    { state } = cut.input,
+    { result } = cut.input.state,
     input = {
       ...cut.input,
       revision: decision.revision,
@@ -121,8 +126,8 @@ async function admit(root, workspace, me, cut, seen) {
       pricedAt: cut.ts,
       state: {
         result: {
-          ...state.result,
-          sessions: state.result.sessions.map(s => (held.has(s.id) ? s : { ...s, visitor: true })),
+          ...result,
+          sessions: result.sessions.map(s => (held.has(s.id) ? s : { ...s, visitor: true })),
         },
       },
       source: { approval: 'decision:' + id, plan: null },
@@ -136,7 +141,7 @@ async function admit(root, workspace, me, cut, seen) {
     disk: {
       root: workspace,
       source: 'allocated',
-      read: () => ({ boot: seen.disk.boot, now, sample: seen.disk }),
+      read: () => ({ boot: disk.boot, now, sample: disk }),
     },
   });
   // Until Helm retires, ended grants are observed on their own tasks before this task takes its folder.
@@ -160,34 +165,44 @@ if (process.argv[1] === import.meta.filename) {
   try {
     const me = api('caller');
     requireThat(lead(me), 'caller is not an unsandboxed LEAD');
-    const startedAt = Date.now() / 1000,
-      du = spawnSync('du', ['-sB1', '-H', ...cut.exclude.map(path => '--exclude=' + path), workspace], {
-        encoding: 'utf8',
-        timeout: left(45000),
-      });
-    // Count what exists: only vanished paths may fail.
-    requireThat(
-      /^(.+: No such file or directory\n)*\d+\t/.test(du.stderr + du.stdout),
-      du.error?.message ?? du.stderr,
-    );
     const seen = {
+      workspace,
+      me,
+      cut,
       ids: [...cut.input.state.result.sessions, ...api('archives')].map(session => session.id),
-      disk: {
+    };
+    const dry = () => {
+      for (const name of readdirSync(live))
+        if (/^(book-|bootstrap-|registration|launched)/.test(name))
+          copyFileSync(join(live, name), join(copy, name));
+      return admit(copy, seen);
+    };
+    writeFileSync(join(copy, 'helm.lock'), '');
+    result = await dry();
+    // Only a launch nothing else refuses walks the workspace.
+    if (result.reason === 'unknown-host') {
+      const startedAt = Date.now() / 1000,
+        du = spawnSync('du', ['-sB1', '-H', ...cut.exclude.map(path => '--exclude=' + path), workspace], {
+          encoding: 'utf8',
+          timeout: left(45000),
+        });
+      // Count what exists: only vanished paths may fail.
+      requireThat(
+        /^(.+: No such file or directory\n)*\d+\t/.test(du.stderr + du.stdout),
+        du.error?.message ?? du.stderr,
+      );
+      seen.disk = {
         root: workspace,
         source: 'allocated',
         boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
         complete: true,
-        bytes: +du.stdout.split('\t')[0],
+        bytes: parseInt(du.stdout),
         startedAt,
         finishedAt: Date.now() / 1000,
-      },
-    };
-    for (const name of readdirSync(live))
-      if (/^(book-|bootstrap-|registration|launched)/.test(name))
-        copyFileSync(join(live, name), join(copy, name));
-    writeFileSync(join(copy, 'helm.lock'), '');
-    result = await admit(copy, workspace, me, cut, seen);
-    if (admitted(result) && !cut.dry) result = await admit(live, workspace, me, cut, seen);
+      };
+      result = await dry();
+    }
+    if (admitted(result) && !cut.dry) result = await admit(live, seen);
   } catch ({ message }) {
     result = { reason: 'unknown-host', error: message };
   } finally {
