@@ -170,8 +170,7 @@ export const gapAt = gap => poll(runA, a1, ['a', 'run_gap', 120, gap]),
 export const endedAt = (now, end) => observe(now, stopped, [...history, stop(end)]);
 export const visitor = observe(100, [{ ...running('x', 90), visitor: true }]);
 export const firstObservation = emptyAt();
-export const admitted = { reason: 'admit', underuse: true };
-export const reserve = [firstObservation, admitted, req];
+export const reserve = [firstObservation, 'admit', req];
 export const otherTree = { tree: 'other' };
 export const evidence = (patch, hullPatch) => [
   { ...firstObservation, source: { ...source, ...patch, hull: { ...source.hull, ...hullPatch } } },

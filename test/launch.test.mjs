@@ -9,7 +9,6 @@ import {
   a1,
   account,
   activeAt,
-  admitted,
   agent,
   alternate,
   approval,
@@ -216,7 +215,7 @@ const traces = {
     [emptyAt({ used: 50, patch: { used_percent: 10 } }), unknownPolicy, req],
   ],
   'every provider prices its runs from supervisor boundaries': [
-    [firstObservation, admitted, request('a', codex)],
+    [firstObservation, 'admit', request('a', codex)],
     [observe(110, [running('a', 100, codex)], [['a', 'turn_started', 100, {}, 'codex']]), unknownClock],
     [observe(130, [running('a', 109, codex)], [[...sr, 'codex']]), observed(21)],
     [observe(131, [running('a', 109, codex)], [sr]), noClock],
@@ -242,7 +241,7 @@ const traces = {
   ],
   'twice-size stop persists after restart and retains reservation until confirmed': [
     reserve,
-    [activeAt(210), { atSize: true, reason: 'reservation' }, nextRequest],
+    [activeAt(210), reserved, nextRequest],
     [activeAt(310), { stop: twiceSize }],
     [observe(311, stopped, history), { reason: noClock, spent: null, stop: twiceSize }],
     [endedAt(312, 310), { stop: twiceSize, spent: 200 }],
@@ -272,7 +271,7 @@ const traces = {
     ...refusesClock(cutAt({ open_gaps: undefined }), cutAt({ dropped: 1 })),
   ],
   'H2 requires every live grant mark in the retained prefix': [
-    [observe(100, [], [prefixEvent], prefix), admitted, req],
+    [observe(100, [], [prefixEvent], prefix), 'admit', req],
     [retained({ epoch: 'two' }), unknownClock, nextRequest],
     ...[
       null,
@@ -397,8 +396,7 @@ const traces = {
     [emptyAt({ cut: { open_gaps: [{ session_id: 'b' }] } }, 130), observed(0)],
   ],
 };
-const balanced = { reason: 'admit', underuse: false },
-  paced = { reason: 'pacing', underuse: false };
+const paced = 'pacing';
 const weeklyEdges = [7500, 9000, 100, 0, 0];
 const low = 42_920_000_000,
   high = 56_010_000_000;
@@ -765,28 +763,26 @@ Object.assign(cases, {
   },
 });
 // A halted (stopped, saved or archived) session without a grant holds no slot; any other one holds the clock.
-for (const [availability, expected] of [
+for (const [availability, expected = 'admit'] of [
   ['running', noClock],
   ['launching', noClock],
   ['stale', noClock],
   ['unavailable', noClock],
   ['unknown', noClock],
   [undefined, noClock],
-  ['stopped', admitted],
-  ['saved', admitted],
-  ['archived', admitted],
+  ['stopped'],
+  ['saved'],
+  ['archived'],
 ])
   traces['orphan SID ' + availability] = [
     [observe(100, [{ ...running('x', 90), availability }], [], { slots: 1 }), expected, req],
   ];
-// The exporter folds prior and hysteresis into the bounds; the errors only widen the interval.
-for (const [band, edges, rows, pricing] of [
-  [
-    'ordinary',
-    weeklyEdges,
-    [[89.002], [89.00499], [89.005], [89.00501, paced], [73.99499, admitted], [73.995], [73.99501]],
-  ],
-  ['error interval', [7500, 9000, 100, -15, 15], [[77, paced]]],
+// The exporter folds prior and hysteresis into the bounds; only the upper error counts, up to 0.1.
+for (const [band, edges, rows, pricing, now] of [
+  ['ordinary', weeklyEdges, [[89.002], [89.00499], [89.005], [89.00501, paced]]],
+  // At 360 an hour, the 2.9 s left in the window cost this launch 0.29.
+  ['capped margin', [7500, 10000, 2.79, -1, 1], [[2], [2.45, paced]], { until: 103 }, 100.1],
+  ['no margin', [7500, 10000, 2.79, 0, 0], [[2.45]], { until: 103 }, 100.1],
   [
     'quota, baseline, gross and horizon',
     [7500, 9000, 50, 0, 0],
@@ -796,9 +792,9 @@ for (const [band, edges, rows, pricing] of [
   ['lone hard bound', [0, 0.5], [[0, paced]], { gross: undefined }],
   ['lone quota', weeklyEdges, [[74.5], [90.5, paced]], { gross: undefined }],
 ])
-  for (const [used, expected = balanced] of rows)
+  for (const [used, expected = 'admit'] of rows)
     traces['A3 ' + band + ' ' + used] = [
-      [emptyAt({ used, pricing: { baseline: 0, until: 110, edges, ...pricing } }), expected, req],
+      [emptyAt({ used, pricing: { baseline: 0, until: 110, edges, ...pricing } }, now), expected, req],
     ];
 for (const [reason, now, samples] of [
   [

@@ -263,14 +263,13 @@ function admission(
   if (!usage.length || !review || !positive(rate) || !ordered(pricedAt, now)) return 'unknown-policy';
   if (usage.includes(undefined)) return 'unknown-window';
   if (usage.some(exhausted)) return 'exhausted';
-  let underuse = false;
   for (const [name, window] of windows) {
     const pace = pacing?.[name];
     if (!pace || pace.cycle !== window.cycle || !ordered(0, pace.baseline, window.used_percent))
       return 'unknown-policy';
     const horizon = pace.until - now;
     if (horizon <= 0) return 'unknown-policy';
-    const [low, high, quota, lowerError, upperError] = pace.edges;
+    const [, high, quota, , upperError] = pace.edges;
     const charge = ([rate, left], since = now) => (rate * (Math.min(horizon, left) + now - since)) / 3600;
     const gross =
         pace.gross ??
@@ -280,18 +279,16 @@ function admission(
     if (quota !== undefined) {
       const spent = window.used_percent - pace.baseline,
         projected = spent + gross + own;
-      const bp = value => Math.sign(value) * Math.round((Math.abs(value) / quota) * 10000);
       // An idle account with quota left always admits one launch.
-      if (bp((pace.gross === undefined && !running.size ? spent : projected) + upperError) > high)
-        return 'pacing';
-      underuse ||= bp(projected + lowerError) < low;
+      // The sender's upper error is a meter margin; admission allows at most 0.1 point of it.
+      const charged =
+        (pace.gross === undefined && !running.size ? spent : projected) + Math.min(upperError, 0.1);
+      if (Math.round((charged / quota) * 10000) > high) return 'pacing';
       continue;
     }
-    const cost = window.used_percent + gross + own;
-    if (cost > high) return 'pacing';
-    underuse ||= cost < low;
+    if (window.used_percent + gross + own > high) return 'pacing';
   }
-  return underuse ? 'underuse' : 'admit';
+  return 'admit';
 }
 const undecided = (reason, { stop = null, grants = [] } = {}) => ({ reason, spent: null, stop, grants });
 const grantRecord = ({ row, ...grant }) => grant;
@@ -413,7 +410,7 @@ function check(
             ),
           )
       : 'observed';
-  const admitted = verdict === 'admit' || verdict === 'underuse',
+  const admitted = verdict === 'admit',
     fresh = admitted && !retry;
   for (const { id, account } of own) {
     const at = openRun(runs.get(id))?.idle,
@@ -442,7 +439,6 @@ function check(
       revision: decision.revision,
       at: now,
       pricedAt: input.pricedAt ?? now,
-      underuse: verdict === 'underuse',
       cut: { epoch: model.epoch, cursor, ...(event && { event }) },
     });
   }
@@ -456,10 +452,8 @@ function check(
     entries.push({ ...task, shadow });
   if (retry) return admitted || retry.receipt ? replayGrant(retry) : dispatchRefused(verdict);
   return {
-    reason: admitted ? 'admit' : verdict,
-    underuse: verdict === 'underuse',
+    reason: verdict,
     spent,
-    atSize: remaining === 0,
     stop,
     grants: request ? (fresh ? grants.slice(-1) : []) : grants,
   };
